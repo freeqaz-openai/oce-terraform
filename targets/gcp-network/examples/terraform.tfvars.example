@@ -1,0 +1,12 @@
+# Choose a new network and unused ranges, then opt in before planning.
+enable_preview = false
+project_id     = "example-oce-project"
+region         = "us-central1"
+network_name   = "oce-preview"
+
+cidrs = {
+  nodes         = "10.20.0.0/24"
+  pods          = "10.21.0.0/16"
+  services      = "10.22.0.0/20"
+  control_plane = "172.16.1.0/28"
+}

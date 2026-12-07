@@ -13,6 +13,11 @@ Strands Box or implement its EKS admission procedure.
 
 ## Prepare Google Cloud
 
+Choose the network first. You can use an existing subnet or create a new
+one with the [optional Google network root](../gcp-network/). That root
+supplies the subnet and range settings. Keep its state separate from the
+cluster. Either path needs a routed operator connection to the private API.
+
 - Select a dedicated project with billing, the Compute Engine and GKE APIs,
   and quota for the control plane, VMs, and disks. Both pools run in the same
   zone. Check the Regular channel with
@@ -40,10 +45,18 @@ Strands Box or implement its EKS admission procedure.
 
 ## Plan and apply
 
-Use Terraform 1.12.2 or later in the 1.x series. From the GKE directory,
-copy `examples/terraform.tfvars.example` to `terraform.tfvars`, fill in the
-actual values, and set `enable_preview = true`. This directory
-owns its own state. Keep the state and saved plans private.
+Use Terraform 1.12.2 or later in the 1.x series. In the GKE directory,
+prepare the inputs for your chosen network.
+
+- For an **existing subnet**, copy `examples/terraform.tfvars.example`
+  to `terraform.tfvars` and fill in the actual values.
+- For a **new network from this repository**, follow the
+  [network handoff](../gcp-network/README.md#pass-the-network-to-gke).
+  Keep the exported `terraform.tfvars.json` alongside the cluster-only
+  `terraform.tfvars`. Skip the full example to avoid conflicting values.
+
+Review both the network and the operator route. Set `enable_preview = true`
+in the cluster inputs when ready to plan. Keep the state and saved plans private.
 
 ```bash
 umask 077
@@ -193,17 +206,50 @@ paths above before admitting users.
 
 ## Tear down
 
-Keep the private operator route until application cleanup finishes. Remove
-the OCE release and settle backups, retained disks, cloud load balancers and
-external resources with their owners. Return to the original Terraform
-workspace. Turn off `deletion_protection` in `terraform.tfvars`.
-Review and apply a plan containing that setting change, then review a
-destruction plan. Retained disks may continue to incur costs.
+Keep the private operator route until application cleanup finishes. Return
+to the original cluster workspace. Before removing OCE, match volume handles
+to the disks you will retain and identify load balancers. With the verified
+operator environment from above, start with this inventory.
 
 ```bash
 cd "$TF_TARGET_DIR"
+target=$(terraform output -json oce_cluster)
+project=$(jq -er '.project_id' <<<"$target")
+CONTEXT=$(../../scripts/check_gke.py "$KUBECONFIG_FILE" <<<"$target")
+kubectl --kubeconfig "$KUBECONFIG_FILE" --context "$CONTEXT" get pv \
+  -o custom-columns=PV:.metadata.name,RECLAIM:.spec.persistentVolumeReclaimPolicy,DISK:.spec.csi.volumeHandle
+kubectl --kubeconfig "$KUBECONFIG_FILE" --context "$CONTEXT" get services,ingresses -A
+gcloud compute disks list --project "$project"
+gcloud compute forwarding-rules list --project "$project"
+```
+
+The Google lists cover the whole project. Review ownership, Gateway resources,
+database connections and backups separately. If the cluster is unavailable,
+reconcile the inventory with your backups and cloud records before proceeding.
+Remove OCE and account for retained resources. Disks and addresses can
+continue to incur costs.
+
+Turn off `deletion_protection` in `terraform.tfvars` and verify that this is
+the only planned change.
+
+```bash
 terraform plan -out=unprotect.tfplan
+terraform show unprotect.tfplan
+```
+
+Apply the reviewed change and inspect the separate cluster destruction plan.
+
+```bash
 terraform apply unprotect.tfplan
 terraform plan -destroy -out=destroy.tfplan
+terraform show destroy.tfplan
+```
+
+After confirming the target and every deletion, apply the saved plan.
+
+```bash
 terraform apply destroy.tfplan
 ```
+
+If you also created the optional network, verify the cluster is gone before
+deciding whether to [retain or remove the network](../gcp-network/README.md#recover-retain-or-remove).

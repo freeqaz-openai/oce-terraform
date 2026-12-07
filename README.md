@@ -10,6 +10,8 @@ Choose a target for your cluster.
 | [Google Cloud GKE](targets/gcp-gke/) | Private GKE Standard preview and node pools in an existing network                                | Mock plans and a simulated cluster handoff. Live GKE remains unverified.                      |
 | [Azure AKS](targets/azure-aks/)      | Preview private AKS cluster and node pools                                                         | Local mock plans only                                                                        |
 
+For GKE, you can bring a subnet or start with the [optional Google network](targets/gcp-network/). It creates a dedicated VPC, subnet, Cloud Router and outbound Cloud NAT. Apply that root separately and arrange private operator access before creating the cluster. Only the cluster roots produce OCE placement settings.
+
 Each directory is a Terraform root with its own provider lockfile. Follow the target guide to configure credentials and fill in `terraform.tfvars`. For EKS, plan from the repository root with the following commands.
 
 ```bash
@@ -17,7 +19,7 @@ terraform -chdir=targets/aws-eks init -lockfile=readonly
 terraform -chdir=targets/aws-eks plan -out=foundation.tfplan
 ```
 
-Review the saved plan and its costs before applying it. GKE and AKS require `enable_preview = true` to plan their preview resources.
+Review the saved plan and its costs before applying it. The Google network, GKE and AKS roots each require `enable_preview = true` to plan their preview resources.
 
 Keep a separate protected Terraform state and backend key for each target and installation. Use the original state to plan upgrades or destruction. Before destroying a target, remove OCE workloads and reconcile databases, load balancers, retained volumes, and backups with their owners.
 

@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [aws-eks, azure-aks, gcp-gke]
+        target: [aws-eks, azure-aks, gcp-gke, gcp-network]
     defaults:
       run:
         working-directory: targets/${{ matrix.target }}
