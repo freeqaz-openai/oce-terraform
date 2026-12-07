@@ -118,14 +118,15 @@ def render(inventory, dns_ip, git, secrets):
     # Helm chart 10.20.4, single Redis, no Dex or notifications, local cluster.
     repo = pods("argocd-repo-server", "argo-cd")
     redis = pods("argocd-redis", "argo-cd")
-    clients = ["argocd-application-controller", "argocd-server", "argocd-applicationset-controller"]
-    repo_clients = [pods(name, "argo-cd") for name in clients]
-    redis_clients = [pods(name, "argo-cd") for name in ("argocd-application-controller", "argocd-server")] + [
-        repo
-    ]
-    for name, peer in zip(clients, repo_clients):
+    clients = {
+        name: pods(name, "argo-cd")
+        for name in ("argocd-application-controller", "argocd-server", "argocd-applicationset-controller")
+    }
+    redis_clients = [repo]
+    for name, peer in clients.items():
         routes = [tcp("to", [repo], 8081)]
-        if peer in redis_clients:
+        if name != "argocd-applicationset-controller":
+            redis_clients.append(peer)
             routes.append(tcp("to", [redis], 6379))
         yield policy("argocd", name, peer, controller + routes)
     yield policy(
@@ -133,7 +134,7 @@ def render(inventory, dns_ip, git, secrets):
         "repo-server",
         repo,
         [dns, tcp("to", [redis], 6379), {"to": git, "ports": HTTPS}],
-        [tcp("from", repo_clients, 8081)],
+        [tcp("from", list(clients.values()), 8081)],
     )
     yield policy("argocd", "redis", redis, [dns], [tcp("from", redis_clients, 6379)])
     yield policy("argocd", "redis-secret-init", pods("argocd-redis-secret-init", "argo-cd"), controller)
