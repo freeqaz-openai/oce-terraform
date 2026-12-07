@@ -1,0 +1,81 @@
+# Export Layer-1 outputs from targets/aws-eks:
+#   terraform -chdir=../aws-eks output -json oce_cluster
+#   terraform -chdir=../aws-eks output -json oce_placement
+#   terraform -chdir=../aws-eks output -json oce_secrets
+#   terraform -chdir=../aws-eks output -json oce_database
+
+cluster = {
+  region                     = "us-east-2"
+  name                       = "oce-evaluation"
+  arn                        = "arn:aws:eks:us-east-2:123456789012:cluster/oce-evaluation"
+  endpoint                   = "https://REPLACE_WITH_EKS_ENDPOINT.gr7.us-east-2.eks.amazonaws.com"
+  certificate_authority_data = "REPLACE_WITH_BASE64_CLUSTER_CA"
+}
+
+placement = {
+  controlPlane = {
+    nodeSelector = {
+      "oce-role" = "control"
+    }
+  }
+  runtime = {
+    nodeSelector = {
+      "oce-role" = "agents"
+    }
+    gatewayNodeSelector = {
+      "oce-role" = "control"
+    }
+    gatewayStorageClassName = "encrypted-gp3"
+  }
+}
+
+secrets = {
+  enabled                   = true
+  region                    = "us-east-2"
+  prefix                    = "oce/oce-evaluation"
+  external_secrets_role_arn = "arn:aws:iam::123456789012:role/oce-evaluation-ext-secrets"
+  secret_names = {
+    "openshell-kek"            = "oce/oce-evaluation/openshell-kek"
+    "occ-database"             = "oce/oce-evaluation/occ-database"
+    "occ-auth"                 = "oce/oce-evaluation/occ-auth"
+    "occ-private-gateway-key"  = "oce/oce-evaluation/occ-private-gateway-key"
+    "occ-installation-startup" = "oce/oce-evaluation/occ-installation-startup"
+  }
+}
+
+database = {
+  enabled              = true
+  endpoint             = "oce-evaluation-postgres-proxy.proxy-example.us-east-2.rds.amazonaws.com"
+  port                 = 5432
+  database_name        = "openclaw_enterprise"
+  master_secret_arn    = "arn:aws:secretsmanager:us-east-2:123456789012:secret:rds!db-00000000-0000-0000-0000-000000000000-AbCdEf"
+  rds_ca_bundle_region = "us-east-2"
+}
+
+gitops = {
+  # Pin exact 40-character Git commit SHAs and immutable @sha256: image digests.
+  oce_chart_revision = "REPLACE_WITH_40_CHAR_OCE_CHART_COMMIT_SHA"
+  site_repo_url      = "https://git.example.invalid/platform/cluster.git"
+  site_repo_revision = "REPLACE_WITH_40_CHAR_SITE_REPO_COMMIT_SHA"
+  controller_image   = "ghcr.io/openclaw/openclaw-enterprise@sha256:REPLACE_WITH_64_CHAR_HEX_DIGEST"
+  envoy_image        = "docker.io/envoyproxy/envoy@sha256:REPLACE_WITH_64_CHAR_HEX_DIGEST"
+
+  # Defaults shown explicitly:
+  # argocd_version                 = "v3.6.4"
+  # argocd_chart_version           = "10.20.4"
+  # argocd_ha                      = true
+  # cert_manager_version           = "v1.18.4"
+  # envoy_gateway_version          = "v1.6.7"
+  # external_secrets_chart_version = "2.15.0"
+}
+
+# Automatically run the idempotent Day-1 OCE bootstrap helper during apply.
+# Set to false to stage the platform and print the manual scripts/bootstrap-oce command.
+install_oce = true
+
+# Private 0600 kubeconfig and context produced by ../aws-eks/scripts/prepare-kubeconfig.
+kubeconfig_path = "/secure/oce/run/kubeconfig"
+kube_context    = "oce-oce-evaluation"
+
+# Owner-only (0700) local directory outside Terraform state for Day-1 bootstrap receipts.
+receipt_dir = "/secure/oce/receipts"

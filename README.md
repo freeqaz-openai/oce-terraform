@@ -6,9 +6,10 @@ Choose a target for your cluster.
 
 | Target                               | Infrastructure                                                                                     | Verification                                                                                 |
 | ------------------------------------ | -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| [AWS EKS](targets/aws-eks/)          | Dedicated VPC, private node pools, EKS add-ons, operator access, and encrypted storage preparation | Earlier disposable OCE install and upgrade. Model turns and full teardown remain unverified. |
-| [Google Cloud GKE](targets/gcp-gke/) | Private GKE Standard preview and node pools in an existing network                                | Mock plans and a simulated cluster handoff. Live GKE remains unverified.                      |
-| [Azure AKS](targets/azure-aks/)      | Preview private AKS cluster and node pools                                                         | Local mock plans only                                                                        |
+| [AWS EKS](targets/aws-eks/)                           | Dedicated VPC, private node pools, EKS add-ons, operator access, and encrypted storage preparation              | Earlier disposable OCE install and upgrade. Model turns and full teardown remain unverified. |
+| [AWS EKS Platform](targets/aws-eks-platform/)         | Layer-2 StorageClass, platform namespaces, cert-manager, Envoy Gateway, ESO, HA Argo CD, and Day-1 OCE GitOps  | Local mock plans and simulated bootstrap/idempotency tests. Live EKS GitOps remains unverified. |
+| [Google Cloud GKE](targets/gcp-gke/)                  | Private GKE Standard preview and node pools in an existing network                                              | Mock plans and a simulated cluster handoff. Live GKE remains unverified.                     |
+| [Azure AKS](targets/azure-aks/)                       | Preview private AKS cluster and node pools                                                                      | Local mock plans only                                                                        |
 
 For GKE, you can bring a subnet or start with the [optional Google network](targets/gcp-network/). It creates a dedicated VPC, subnet, Cloud Router and outbound Cloud NAT. Apply that root separately and arrange private operator access before creating the cluster. Only the cluster roots produce OCE placement settings.
 

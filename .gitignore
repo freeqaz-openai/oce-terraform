@@ -16,3 +16,6 @@ terraform.rc
 
 # Python test bytecode
 __pycache__/
+
+# Rendered Day-1 platform GitOps manifests
+targets/aws-eks-platform/rendered/
