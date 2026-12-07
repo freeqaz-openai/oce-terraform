@@ -91,6 +91,24 @@ override_resource {
   values          = { arn = "arn:aws:iam::123456789012:role/oce-evaluation-ebs-csi" }
 }
 
+override_resource {
+  target          = aws_launch_template.node["control"]
+  override_during = plan
+  values = {
+    id             = "lt-00000000000000001"
+    latest_version = 1
+  }
+}
+
+override_resource {
+  target          = aws_launch_template.node["agents"]
+  override_during = plan
+  values = {
+    id             = "lt-00000000000000002"
+    latest_version = 1
+  }
+}
+
 variables {
   aws_region         = "us-east-2"
   cluster_name       = "oce-evaluation"
@@ -160,12 +178,18 @@ run "private_cluster" {
   }
 
   assert {
-    condition = (
-      one(aws_launch_template.node.metadata_options).http_tokens == "required" &&
-      one(aws_launch_template.node.metadata_options).http_put_response_hop_limit == 1 &&
-      one(one(aws_launch_template.node.block_device_mappings).ebs).encrypted
-    )
-    error_message = "Worker nodes need encrypted root volumes and IMDSv2 with a one-hop response limit."
+    condition = toset(keys(aws_launch_template.node)) == toset(["control", "agents"]) && alltrue([
+      for role, template in aws_launch_template.node :
+      template.name == "${var.cluster_name}-eks-${role}" &&
+      template.user_data == null &&
+      one(template.metadata_options).http_tokens == "required" &&
+      one(template.metadata_options).http_put_response_hop_limit == 1 &&
+      one(one(template.block_device_mappings).ebs).encrypted &&
+      one(one(template.block_device_mappings).ebs).volume_type == "gp3" &&
+      one(one(template.block_device_mappings).ebs).volume_size == 80 &&
+      one(aws_eks_node_group.this[role].launch_template).id == template.id
+    ]) && output.agent_seccomp_profile == null
+    error_message = "Each node pool needs its own launch template with encrypted 80 GiB gp3 root volume, IMDSv2 hop limit 1, and no user_data by default."
   }
 
   # CoreDNS and CSI must start before switching from standard to strict enforcement.
@@ -367,4 +391,129 @@ run "refuse_zone_without_agent_offering" {
   }
 
   expect_failures = [aws_eks_node_group.this["agents"]]
+}
+
+run "bake_agent_seccomp_profile_default_path" {
+  command = plan
+
+  variables {
+    agent_seccomp_profile_json = "{\"defaultAction\":\"SCMP_ACT_ERRNO\",\"architectures\":[\"SCMP_ARCH_X86_64\"],\"syscalls\":[{\"names\":[\"unshare\"],\"action\":\"SCMP_ACT_ALLOW\"}]}\n"
+  }
+
+  assert {
+    condition     = aws_launch_template.node["control"].user_data == null
+    error_message = "Control plane nodes must never receive Agent seccomp user_data."
+  }
+
+  assert {
+    condition = (
+      aws_launch_template.node["agents"].user_data != null &&
+      length(base64decode(aws_launch_template.node["agents"].user_data)) <= 12288 &&
+      startswith(base64decode(aws_launch_template.node["agents"].user_data), "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"===OCE_AGENT_SECCOMP_MIME_BOUNDARY===\"\n\n--===OCE_AGENT_SECCOMP_MIME_BOUNDARY===\nContent-Type: text/cloud-config; charset=\"us-ascii\"\n\n#cloud-config\n") &&
+      endswith(base64decode(aws_launch_template.node["agents"].user_data), "\n--===OCE_AGENT_SECCOMP_MIME_BOUNDARY===--\n")
+    )
+    error_message = "Agent user_data must be an AL2023-compatible multipart/mixed text/cloud-config MIME archive within EC2 user-data limits."
+  }
+
+  assert {
+    condition = (
+      length(yamldecode(split("\n--===OCE_AGENT_SECCOMP_MIME_BOUNDARY===--", split("#cloud-config\n", base64decode(aws_launch_template.node["agents"].user_data))[1])[0]).write_files) == 1 &&
+      one(yamldecode(split("\n--===OCE_AGENT_SECCOMP_MIME_BOUNDARY===--", split("#cloud-config\n", base64decode(aws_launch_template.node["agents"].user_data))[1])[0]).write_files).path == "/var/lib/kubelet/seccomp/openclaw/codex-${sha256(var.agent_seccomp_profile_json)}.json" &&
+      one(yamldecode(split("\n--===OCE_AGENT_SECCOMP_MIME_BOUNDARY===--", split("#cloud-config\n", base64decode(aws_launch_template.node["agents"].user_data))[1])[0]).write_files).owner == "root:root" &&
+      one(yamldecode(split("\n--===OCE_AGENT_SECCOMP_MIME_BOUNDARY===--", split("#cloud-config\n", base64decode(aws_launch_template.node["agents"].user_data))[1])[0]).write_files).permissions == "0644" &&
+      one(yamldecode(split("\n--===OCE_AGENT_SECCOMP_MIME_BOUNDARY===--", split("#cloud-config\n", base64decode(aws_launch_template.node["agents"].user_data))[1])[0]).write_files).encoding == "gz+b64" &&
+      one(yamldecode(split("\n--===OCE_AGENT_SECCOMP_MIME_BOUNDARY===--", split("#cloud-config\n", base64decode(aws_launch_template.node["agents"].user_data))[1])[0]).write_files).content == base64gzip(var.agent_seccomp_profile_json)
+    )
+    error_message = "Agent cloud-config must write the exact gzip+b64 seccomp profile to the content-addressed kubelet seccomp path with root:root ownership and 0644 permissions."
+  }
+
+  assert {
+    condition = output.agent_seccomp_profile == {
+      localhost_profile = "openclaw/codex-${sha256(var.agent_seccomp_profile_json)}.json"
+      node_path         = "/var/lib/kubelet/seccomp/openclaw/codex-${sha256(var.agent_seccomp_profile_json)}.json"
+      sha256            = sha256(var.agent_seccomp_profile_json)
+    }
+    error_message = "The agent_seccomp_profile output must expose the relative localhost path, full node path, and SHA-256 digest."
+  }
+}
+
+run "bake_agent_seccomp_profile_custom_path" {
+  command = plan
+
+  variables {
+    agent_seccomp_profile_json = "{\"defaultAction\":\"SCMP_ACT_ERRNO\",\"architectures\":[\"SCMP_ARCH_X86_64\"],\"syscalls\":[]}\n"
+    agent_seccomp_profile_path = "openclaw/codex-0.164.0-0123456789abcdef.json"
+  }
+
+  assert {
+    condition = (
+      aws_launch_template.node["control"].user_data == null &&
+      one(yamldecode(split("\n--===OCE_AGENT_SECCOMP_MIME_BOUNDARY===--", split("#cloud-config\n", base64decode(aws_launch_template.node["agents"].user_data))[1])[0]).write_files).path == "/var/lib/kubelet/seccomp/openclaw/codex-0.164.0-0123456789abcdef.json" &&
+      output.agent_seccomp_profile.localhost_profile == "openclaw/codex-0.164.0-0123456789abcdef.json" &&
+      output.agent_seccomp_profile.node_path == "/var/lib/kubelet/seccomp/openclaw/codex-0.164.0-0123456789abcdef.json"
+    )
+    error_message = "A custom relative seccomp path must write to /var/lib/kubelet/seccomp/<path> on Agent nodes only."
+  }
+}
+
+run "refuse_invalid_agent_seccomp_json" {
+  command = plan
+
+  variables {
+    agent_seccomp_profile_json = "{not-valid-json"
+  }
+
+  expect_failures = [var.agent_seccomp_profile_json]
+}
+
+run "refuse_agent_seccomp_json_missing_default_action" {
+  command = plan
+
+  variables {
+    agent_seccomp_profile_json = "{\"syscalls\":[]}"
+  }
+
+  expect_failures = [var.agent_seccomp_profile_json]
+}
+
+run "refuse_agent_seccomp_json_allow_default" {
+  command = plan
+
+  variables {
+    agent_seccomp_profile_json = "{\"defaultAction\":\"SCMP_ACT_ALLOW\"}"
+  }
+
+  expect_failures = [var.agent_seccomp_profile_json]
+}
+
+run "refuse_agent_seccomp_path_without_json" {
+  command = plan
+
+  variables {
+    agent_seccomp_profile_path = "openclaw/codex-0.164.0-0123456789abcdef.json"
+  }
+
+  expect_failures = [var.agent_seccomp_profile_path]
+}
+
+run "refuse_agent_seccomp_path_traversal" {
+  command = plan
+
+  variables {
+    agent_seccomp_profile_json = "{\"defaultAction\":\"SCMP_ACT_ERRNO\"}"
+    agent_seccomp_profile_path = "../escape.json"
+  }
+
+  expect_failures = [var.agent_seccomp_profile_path]
+}
+
+run "refuse_agent_seccomp_path_unconfined" {
+  command = plan
+
+  variables {
+    agent_seccomp_profile_json = "{\"defaultAction\":\"SCMP_ACT_ERRNO\"}"
+    agent_seccomp_profile_path = "openclaw/unconfined/codex.json"
+  }
+
+  expect_failures = [var.agent_seccomp_profile_path]
 }

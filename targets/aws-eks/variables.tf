@@ -185,3 +185,50 @@ variable "strict_network_policy" {
   type        = bool
   default     = false
 }
+
+variable "agent_seccomp_profile_json" {
+  description = "Optional reviewed Codex localhost seccomp profile JSON baked onto Agent pool nodes via AL2023 cloud-init user data. Leave null to omit custom user data."
+  type        = string
+  default     = null
+
+  validation {
+    condition = var.agent_seccomp_profile_json == null ? true : try(
+      keys(jsondecode(var.agent_seccomp_profile_json)) != null &&
+      can(regex("^SCMP_ACT_[A-Z0-9_]+$", jsondecode(var.agent_seccomp_profile_json).defaultAction)) &&
+      jsondecode(var.agent_seccomp_profile_json).defaultAction != "SCMP_ACT_ALLOW",
+      false
+    )
+    error_message = "Provide a valid OCI seccomp JSON object with a non-allow defaultAction (for example SCMP_ACT_ERRNO)."
+  }
+
+  validation {
+    condition = var.agent_seccomp_profile_json == null ? true : (
+      length(var.agent_seccomp_profile_json) <= 131072 &&
+      length(base64gzip(var.agent_seccomp_profile_json)) <= 10240
+    )
+    error_message = "The gzip-compressed base64 seccomp profile must fit within 10,240 bytes so the merged EKS AL2023 user data stays within the 16 KiB EC2 limit."
+  }
+}
+
+variable "agent_seccomp_profile_path" {
+  description = "Optional relative path under /var/lib/kubelet/seccomp for the baked Agent seccomp profile (matching OCE runtime.codexSeccompProfile). Defaults to openclaw/codex-<sha256>.json when agent_seccomp_profile_json is set."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.agent_seccomp_profile_path == null ? true : var.agent_seccomp_profile_json != null
+    error_message = "Set agent_seccomp_profile_json when configuring agent_seccomp_profile_path."
+  }
+
+  validation {
+    condition = var.agent_seccomp_profile_path == null ? true : (
+      length(var.agent_seccomp_profile_path) <= 240 &&
+      can(regex("^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\\.json$", var.agent_seccomp_profile_path)) &&
+      !anytrue([
+        for segment in split("/", var.agent_seccomp_profile_path) :
+        segment == "." || segment == ".." || lower(segment) == "unconfined"
+      ])
+    )
+    error_message = "Use a relative .json path under /var/lib/kubelet/seccomp using [A-Za-z0-9._/-] with no traversal or unconfined segments."
+  }
+}

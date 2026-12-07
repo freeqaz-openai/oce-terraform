@@ -14,3 +14,11 @@ api_public_access_cidrs = []
 # After preparing and testing policies for system services, set this to true
 # and apply the change before starting any OCE workloads.
 strict_network_policy = false
+
+# Optional: bake a reviewed Codex localhost seccomp profile onto oce-role=agents
+# nodes via AL2023 multipart/mixed cloud-init user data (merged automatically by
+# EKS with its managed nodeadm NodeConfig). Supply the JSON via -var or a local
+# override; agent_seccomp_profile_path defaults to openclaw/codex-<sha256>.json
+# under /var/lib/kubelet/seccomp/.
+# agent_seccomp_profile_json = "{\"defaultAction\":\"SCMP_ACT_ERRNO\",\"architectures\":[\"SCMP_ARCH_X86_64\"],\"syscalls\":[]}"
+# agent_seccomp_profile_path = "openclaw/codex-0.164.0-<profile-sha256>.json"

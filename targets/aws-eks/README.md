@@ -139,11 +139,24 @@ that transition. Verify real DNS, allowed and denied traffic, and webhook
 admission after the strict-mode rollout.
 
 Provision and mount a disposable claim, and keep node capacity in its availability
-zone. Install the reviewed runtime seccomp profile on every eligible Agent node,
-including replacements. Prepare private TLS-verified PostgreSQL with separate app
-and migrator roles, supported images and registry access, the Gateway and
-certificate controllers, and the selected OCE profile. Keep application and model
-credentials in the protected OCE inputs.
+zone. To bake a reviewed Codex localhost seccomp profile onto every `oce-role=agents`
+node (including autoscaling and rolling replacements), pass the generated profile JSON
+in `agent_seccomp_profile_json` and, optionally, an explicit relative path in
+`agent_seccomp_profile_path` (defaults to `openclaw/codex-<sha256>.json`, matching
+OCE's `runtime.codexSeccompProfile`). Because this target uses the EKS-managed
+`AL2023_x86_64_STANDARD` AMI without a custom `image_id`, EKS automatically merges
+the Agent launch template's `multipart/mixed` `text/cloud-config` part with its own
+`application/node.eks.aws` `NodeConfig` part. `cloud-init` writes the profile to
+`/var/lib/kubelet/seccomp/<relative-path>` (`root:root`, mode `0644`, gzip+base64
+encoded to preserve exact bytes and stay within EC2 user-data limits) before
+`nodeadm-run.service` starts `kubelet`, while the `control` launch template stays
+free of custom user data. Read `terraform output -json agent_seccomp_profile` for
+the configured `localhost_profile`, `node_path`, and `sha256`, and verify the profile
+with a disposable probe before enabling Agents. Prepare private TLS-verified
+PostgreSQL with separate app and migrator roles, supported images and registry
+access, the Gateway and certificate controllers, and the selected OCE profile. Keep
+application and model credentials in the protected OCE inputs.
+[OCE Codex sandbox guide](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/guides/deploy/codex-sandbox.md) ·
 [OCE installation preparation](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/guides/deploy/production-installation-preparation.md) ·
 [OCE compute requirements](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/reference/drivers/kubernetes-compute.md#requirements).
 
@@ -177,7 +190,7 @@ The command writes the kubeconfig directly to the protected OCE input directory
 after the checks pass. If a check fails, correct the reported condition and
 repeat the check before changing directories.
 
-Continue in the same shell with the [Terraform handoff in the OCE guide](https://github.com/openclaw/openclaw-enterprise/blob/52457c4472bf1a798df6c5fd3f2ef0b01df58f31/docs/guides/deploy/production-installation-preparation.md#use-a-terraform-managed-eks-cluster).
+Continue in the same shell with the [Terraform handoff in the OCE guide](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/guides/deploy/production-installation-preparation.md#use-a-terraform-managed-eks-cluster).
 After both node pools are Ready, follow the linked address refresh procedure.
 Review API egress and webhook ingress separately. Keep the fresh `inventory`
 value in this Bash session.
