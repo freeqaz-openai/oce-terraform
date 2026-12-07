@@ -174,7 +174,16 @@ admission after the strict-mode rollout.
 Provision and mount a disposable claim, and keep node capacity in its availability
 zone. If using a localhost seccomp profile, verify the installed bytes and run
 the disposable sandbox probe from the Codex guide on every eligible Agent
-node, including replacements. Keep unverified nodes out of Agent scheduling.
+node, including replacements. The pool label alone admits new nodes immediately.
+For Compute placement, add a second selector to the site's `runtime.nodeSelector`,
+for example `example.com.node-restriction.kubernetes.io/codex-profile: reviewed-v1`.
+Use a unique value for each reviewed profile and runtime combination. Enforce
+NodeRestriction and restrict label writes to the verifier. Apply the label to
+individual nodes only after verification, never through pool labels. Revoke it
+before changing a verified node. For OpenShell, enforce the same eligibility
+through its placement or cluster admission controls because it does not inherit
+the Compute selector. Keep Agents stopped if you cannot enforce eligibility.
+
 If Terraform supplies the profile, compare `terraform output -json agent_seccomp_profile`
 with the approved digest and file on each node. Set `runtime.codexSeccompProfile`
 to `localhost_profile` in the Installation only after verification.
@@ -198,16 +207,16 @@ cordoned nodes and nodes with `NoSchedule` or `NoExecute` taints.
 cannot guarantee that a Pod will start or a volume will bind.
 
 The check requires the credential owner's permission to use kubectl without
-preferences. For an authorized session, run `export KUBECTL_KUBERC=false` in
-the same operator shell before the foundation check. If your policy requires
-kubectl preferences, use your approved infrastructure workflow. Complete the
+preferences. The command below scopes that exception to the helper process.
+Use it only after approval. If your policy requires kubectl preferences for
+all reads, use your approved infrastructure workflow. Complete the
 traffic, admission, and volume checks before installing OCE. When using a tunnel,
 pass the same `--tunnel-port PORT` to the foundation check.
 
 ```bash
 OCC_INPUT_DIRECTORY=$(mktemp -d "$RUN_DIR/occ.XXXXXXXX")
 KUBECONFIG_FILE="$OCC_INPUT_DIRECTORY/kubeconfig"
-CONTEXT=$(./scripts/prepare-kubeconfig --check "$KUBECONFIG_FILE")
+CONTEXT=$(env -u KUBERC KUBECTL_KUBERC=false ./scripts/prepare-kubeconfig --check "$KUBECONFIG_FILE")
 export OCC_INPUT_DIRECTORY KUBECONFIG_FILE CONTEXT
 cd "$OCE_CHECKOUT"
 ```
@@ -216,6 +225,8 @@ The command writes the kubeconfig directly to the protected OCE input directory
 after the checks pass. If a check fails, correct the reported condition and
 repeat the check before changing directories.
 
+For the OCE inventory refresh, keep `KUBECTL_KUBERC` unset or `true` and set
+`POLICY_FILE` to the credential owner's approved absolute plugin policy path.
 Continue in the same shell with the [Terraform handoff in the OCE guide](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/guides/deploy/production-installation-preparation.md#use-a-terraform-managed-eks-cluster).
 After both node pools are Ready, follow the linked address refresh procedure.
 Review API egress and webhook ingress separately. Keep the fresh `inventory`
