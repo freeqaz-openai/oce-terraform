@@ -40,6 +40,13 @@ locals {
     "",
   ]))
 
+  # EKS requires a replacement group to change launch template IDs. Keep
+  # both pools on the original template until the operator opts in.
+  pool_template = {
+    control = "node"
+    agents  = var.agent_seccomp_profile_json == null ? "node" : "agents"
+  }
+
   # Terraform has no IPv4 overlap predicate. Compare the inclusive IP ranges.
   vpc_range = [
     for host in [0, -1] : sum([
@@ -216,8 +223,13 @@ resource "aws_iam_role_policy_attachment" "node" {
   policy_arn = "${local.aws_policy}/${each.value}"
 }
 
+moved {
+  from = aws_launch_template.node
+  to   = aws_launch_template.node["node"]
+}
+
 resource "aws_launch_template" "node" {
-  for_each = var.node_pools
+  for_each = toset(values(local.pool_template))
 
   name      = "${var.cluster_name}-eks-${each.key}"
   user_data = each.key == "agents" ? local.agent_seccomp_user_data : null
@@ -254,8 +266,8 @@ resource "aws_eks_node_group" "this" {
   labels          = { "oce-role" = each.key }
 
   launch_template {
-    id      = aws_launch_template.node[each.key].id
-    version = tostring(aws_launch_template.node[each.key].latest_version)
+    id      = aws_launch_template.node[local.pool_template[each.key]].id
+    version = tostring(aws_launch_template.node[local.pool_template[each.key]].latest_version)
   }
 
   scaling_config {

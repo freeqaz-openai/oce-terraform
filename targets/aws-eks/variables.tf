@@ -193,12 +193,12 @@ variable "agent_seccomp_profile_json" {
 
   validation {
     condition = var.agent_seccomp_profile_json == null ? true : try(
-      keys(jsondecode(var.agent_seccomp_profile_json)) != null &&
-      can(regex("^SCMP_ACT_[A-Z0-9_]+$", jsondecode(var.agent_seccomp_profile_json).defaultAction)) &&
-      jsondecode(var.agent_seccomp_profile_json).defaultAction != "SCMP_ACT_ALLOW",
+      jsondecode(var.agent_seccomp_profile_json).defaultAction == "SCMP_ACT_ERRNO" &&
+      length([for key in keys(jsondecode(var.agent_seccomp_profile_json)) : key if lower(key) == "defaultaction"]) == 1 &&
+      can(jsondecode(var.agent_seccomp_profile_json).syscalls[0].action),
       false
     )
-    error_message = "Provide a valid OCI seccomp JSON object with a non-allow defaultAction (for example SCMP_ACT_ERRNO)."
+    error_message = "Supply the reviewed OCE Codex profile with defaultAction SCMP_ACT_ERRNO and a nonempty syscalls array."
   }
 
   validation {
@@ -206,7 +206,7 @@ variable "agent_seccomp_profile_json" {
       length(var.agent_seccomp_profile_json) <= 131072 &&
       length(base64gzip(var.agent_seccomp_profile_json)) <= 10240
     )
-    error_message = "The gzip-compressed base64 seccomp profile must fit within 10,240 bytes so the merged EKS AL2023 user data stays within the 16 KiB EC2 limit."
+    error_message = "Limit the profile to 131,072 characters and 10,240 bytes after gzip and base64 to leave room for EKS bootstrap data."
   }
 }
 
@@ -223,12 +223,13 @@ variable "agent_seccomp_profile_path" {
   validation {
     condition = var.agent_seccomp_profile_path == null ? true : (
       length(var.agent_seccomp_profile_path) <= 240 &&
+      try(endswith(var.agent_seccomp_profile_path, "${sha256(var.agent_seccomp_profile_json)}.json"), false) &&
       can(regex("^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\\.json$", var.agent_seccomp_profile_path)) &&
       !anytrue([
         for segment in split("/", var.agent_seccomp_profile_path) :
         segment == "." || segment == ".." || lower(segment) == "unconfined"
       ])
     )
-    error_message = "Use a relative .json path under /var/lib/kubelet/seccomp using [A-Za-z0-9._/-] with no traversal or unconfined segments."
+    error_message = "Use a relative path of at most 240 characters under the kubelet seccomp root ending in <profile-sha256>.json. Use [A-Za-z0-9._/-] without traversal or unconfined segments."
   }
 }

@@ -39,6 +39,39 @@ a maintenance window. Existing connections through the retired gateway can
 break, and external allowlists may need the surviving gateway's address.
 [AWS NAT gateway availability](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-basics.html).
 
+### Optional Codex seccomp profile
+
+If your node runtime blocks the Codex sandbox, follow the
+[OCE Codex sandbox guide](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/guides/deploy/codex-sandbox.md)
+to capture the baseline and generate and review the profile. Keep its provenance.
+Use this option only for nodes matching that baseline. The JSON goes into
+Terraform state and EC2 user data. Keep credentials out of it.
+
+From the EKS target directory, put the reviewed profile in a private, ignored
+variables file **before planning**. Preserve the final newline.
+
+```bash
+umask 077
+jq -n --rawfile profile /secure/codex-bwrap.json \
+  '{agent_seccomp_profile_json: $profile}' > seccomp.auto.tfvars.json
+```
+
+Without a profile both pools keep the existing launch template. **Enabling or
+removing a profile replaces the Agent node group.** Plan downtime, stop Agent
+work and protect persistent data before changing it. Changing the profile while
+enabled rolls the Agent nodes. Keep workloads paused until you verify the
+replacement nodes and update the Installation. The control pool keeps its
+original template.
+
+On the managed AL2023 image, EKS merges the Agent cloud-init part with node
+bootstrap data. It requests a root-owned file with mode `0644` under
+`/var/lib/kubelet/seccomp`. The default relative path is
+`openclaw/codex-<sha256>.json`. Set `agent_seccomp_profile_path` for a versioned
+path ending in the same digest and `.json`. Terraform checks the path, size and
+basic profile shape. Review the actual syscall rules yourself.
+
+### Plan and apply
+
 From this repository checkout, enter the AWS EKS target and create a private variables file.
 
 ```bash
@@ -139,24 +172,17 @@ that transition. Verify real DNS, allowed and denied traffic, and webhook
 admission after the strict-mode rollout.
 
 Provision and mount a disposable claim, and keep node capacity in its availability
-zone. To bake a reviewed Codex localhost seccomp profile onto every `oce-role=agents`
-node (including autoscaling and rolling replacements), pass the generated profile JSON
-in `agent_seccomp_profile_json` and, optionally, an explicit relative path in
-`agent_seccomp_profile_path` (defaults to `openclaw/codex-<sha256>.json`, matching
-OCE's `runtime.codexSeccompProfile`). Because this target uses the EKS-managed
-`AL2023_x86_64_STANDARD` AMI without a custom `image_id`, EKS automatically merges
-the Agent launch template's `multipart/mixed` `text/cloud-config` part with its own
-`application/node.eks.aws` `NodeConfig` part. `cloud-init` writes the profile to
-`/var/lib/kubelet/seccomp/<relative-path>` (`root:root`, mode `0644`, gzip+base64
-encoded to preserve exact bytes and stay within EC2 user-data limits) before
-`nodeadm-run.service` starts `kubelet`, while the `control` launch template stays
-free of custom user data. Read `terraform output -json agent_seccomp_profile` for
-the configured `localhost_profile`, `node_path`, and `sha256`, and verify the profile
-with a disposable probe before enabling Agents. Prepare private TLS-verified
-PostgreSQL with separate app and migrator roles, supported images and registry
-access, the Gateway and certificate controllers, and the selected OCE profile. Keep
-application and model credentials in the protected OCE inputs.
-[OCE Codex sandbox guide](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/guides/deploy/codex-sandbox.md) ·
+zone. If using a localhost seccomp profile, verify the installed bytes and run
+the disposable sandbox probe from the Codex guide on every eligible Agent
+node, including replacements. Keep unverified nodes out of Agent scheduling.
+If Terraform supplies the profile, compare `terraform output -json agent_seccomp_profile`
+with the approved digest and file on each node. Set `runtime.codexSeccompProfile`
+to `localhost_profile` in the Installation only after verification.
+
+Prepare private TLS-verified PostgreSQL with separate app and migrator roles,
+supported images and registry access, the Gateway and certificate controllers,
+and the selected OCE profile. Keep application and model credentials in the
+protected OCE inputs.
 [OCE installation preparation](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/guides/deploy/production-installation-preparation.md) ·
 [OCE compute requirements](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/reference/drivers/kubernetes-compute.md#requirements).
 

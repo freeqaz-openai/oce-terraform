@@ -15,10 +15,7 @@ api_public_access_cidrs = []
 # and apply the change before starting any OCE workloads.
 strict_network_policy = false
 
-# Optional: bake a reviewed Codex localhost seccomp profile onto oce-role=agents
-# nodes via AL2023 multipart/mixed cloud-init user data (merged automatically by
-# EKS with its managed nodeadm NodeConfig). Supply the JSON via -var or a local
-# override; agent_seccomp_profile_path defaults to openclaw/codex-<sha256>.json
-# under /var/lib/kubelet/seccomp/.
-# agent_seccomp_profile_json = "{\"defaultAction\":\"SCMP_ACT_ERRNO\",\"architectures\":[\"SCMP_ARCH_X86_64\"],\"syscalls\":[]}"
-# agent_seccomp_profile_path = "openclaw/codex-0.164.0-<profile-sha256>.json"
+# Optional Codex sandbox profile. Follow the README to put the reviewed
+# agent_seccomp_profile_json in seccomp.auto.tfvars.json. Enabling or removing
+# it replaces the Agent group. Omit agent_seccomp_profile_path to use the
+# content-addressed default.
