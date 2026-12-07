@@ -11,3 +11,6 @@ service_range_name   = "oce-preview-services"
 control_plane_cidr   = "172.16.1.0/28"
 operator_cidrs       = ["10.20.30.40/32"]
 node_service_account = "oce-gke-node@example-oce-project.iam.gserviceaccount.com"
+
+# Check the Regular channel in this zone. If its default does not fit the
+# selected OCE release, set kubernetes_version to an offered full build (1.35+).

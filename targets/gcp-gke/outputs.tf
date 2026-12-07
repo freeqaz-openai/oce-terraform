@@ -1,9 +1,11 @@
 output "oce_cluster" {
-  description = "GKE cluster identity for the operator handoff."
+  description = "GKE identity, private API address, and public CA for the operator handoff."
   value = {
-    project_id = var.project_id
-    location   = var.zone
-    name       = google_container_cluster.oce.name
+    project_id                 = var.project_id
+    location                   = var.zone
+    name                       = google_container_cluster.oce.name
+    private_endpoint           = google_container_cluster.oce.private_cluster_config[0].private_endpoint
+    certificate_authority_data = google_container_cluster.oce.master_auth[0].cluster_ca_certificate
   }
 }
 

@@ -7,7 +7,7 @@ Choose a target for your cluster.
 | Target                               | Infrastructure                                                                                     | Verification                                                                                 |
 | ------------------------------------ | -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | [AWS EKS](targets/aws-eks/)          | Dedicated VPC, private node pools, EKS add-ons, operator access, and encrypted storage preparation | Earlier disposable OCE install and upgrade. Model turns and full teardown remain unverified. |
-| [Google Cloud GKE](targets/gcp-gke/) | Preview GKE Standard cluster and node pools in an existing network                                 | Local mock plans only                                                                        |
+| [Google Cloud GKE](targets/gcp-gke/) | Private GKE Standard preview and node pools in an existing network                                | Mock plans and a simulated cluster handoff. Live GKE remains unverified.                      |
 | [Azure AKS](targets/azure-aks/)      | Preview private AKS cluster and node pools                                                         | Local mock plans only                                                                        |
 
 Each directory is a Terraform root with its own provider lockfile. Follow the target guide to configure credentials and fill in `terraform.tfvars`. For EKS, plan from the repository root with the following commands.
@@ -27,7 +27,9 @@ Use the target directory and Terraform workspace of the cluster you checked.
 Prepare an OCE site JSON file with `controlPlane` and `runtime` objects. Set the
 current Kubernetes API CIDRs and other site settings. On EKS, you can also
 [import the reviewed API addresses](targets/aws-eks/README.md#4-check-the-foundation-and-install-oce)
-with `--eks-inventory`. Omit example placement values you don't intend to use.
+with `--eks-inventory`. On GKE, use the
+[checked private endpoint and placement](targets/gcp-gke/README.md#prepare-the-oce-profile)
+with `--gke-kubeconfig`. Omit example placement values you don't intend to use.
 
 From this repository's root, run the helper with Python 3 and Terraform on your
 path. Choose a new file in a private directory you own.

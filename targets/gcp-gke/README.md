@@ -3,8 +3,11 @@
 This target plans a zonal GKE Standard cluster with private Ubuntu nodes, a
 private Kubernetes API endpoint, Dataplane V2, and the Compute Engine
 Persistent Disk CSI driver. It creates separate single-node AMD64 pools for
-the OCE control plane and Agents. Credential-free Terraform tests cover the
-plan. Live GKE provisioning and OCE qualification remain open.
+the OCE control plane and Agents. The checked handoff prepares
+inputs for OCE's own `openclaw` or `codex` profile renderer and Helm chart.
+Tests cover mock plans and simulated cluster reads. Live provisioning, Agent
+traffic and storage still need verification. This target does not qualify
+Strands Box or implement its EKS admission procedure.
 [Network isolation](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/latest/network-isolation)
 · [Dataplane V2](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/dataplane-v2)
 
@@ -12,7 +15,11 @@ plan. Live GKE provisioning and OCE qualification remain open.
 
 - Select a dedicated project with billing, the Compute Engine and GKE APIs,
   and quota for the control plane, VMs, and disks. Both pools run in the same
-  zone. Use a supported Kubernetes version for your OCE release.
+  zone. Check the Regular channel with
+  `gcloud container get-server-config --project PROJECT --zone ZONE`.
+  Select Kubernetes 1.35 or newer for both pools and the API. If the channel
+  default is unsuitable, set `kubernetes_version` to an offered full GKE build.
+  It sets the control plane minimum. GKE continues to manage upgrades.
 - In that project and region, provide an existing subnet with Private Google
   Access and distinct IPv4 secondary ranges for Pods and Services. Select a
   free control-plane /28 outside the subnet ranges and other connected
@@ -33,13 +40,15 @@ plan. Live GKE provisioning and OCE qualification remain open.
 
 ## Plan and apply
 
-From the GKE directory, copy `examples/terraform.tfvars.example` to `terraform.tfvars`,
-fill in the actual values, and set `enable_preview = true`. This directory
+Use Terraform 1.12.2 or later in the 1.x series. From the GKE directory,
+copy `examples/terraform.tfvars.example` to `terraform.tfvars`, fill in the
+actual values, and set `enable_preview = true`. This directory
 owns its own state. Keep the state and saved plans private.
 
 ```bash
 umask 077
 terraform init -lockfile=readonly
+terraform validate
 terraform plan -out=preview.tfplan
 terraform show preview.tfplan
 ```
@@ -51,63 +60,148 @@ creates billable resources.
 terraform apply preview.tfplan
 ```
 
-## Prepare the cluster for OCE
+## Verify the private cluster
 
-Install the Google Cloud CLI, GKE auth plugin, kubectl, and jq on your routed
-operator host. Use the GKE administrator identity and keep this kubeconfig separate
-from other clusters.
+Run these Bash commands from the applied GKE target and Terraform workspace.
+For an older checkout, review and apply the output changes first. The new
+`oce_cluster` fields identify the private endpoint and public CA. They contain
+no client key. Refresh the handoff after endpoint or CA rotation, recreation,
+or a change of workspace.
+
+On the routed operator host install Python 3, jq, a current Google Cloud CLI,
+[`gke-gcloud-auth-plugin` on PATH](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/cluster-access-for-kubectl)
+and compatible kubectl. Use the GKE administrator identity. The checks read the
+cluster description, Kubernetes version, Nodes, CSINodes and StorageClasses.
+Use a fresh gcloud kubeconfig with the standard plugin and the active account
+or Application Default Credentials. The checked commands require permission to
+run kubectl without preferences. If your policy requires preferences, use your
+approved cluster checks and the [manual profile route](../../README.md#configure-oce-placement).
+
+Keep the protected directory for installation and recovery. Set the OCE checkout
+to the release matching your controller and runtime images.
 
 ```bash
 set -euo pipefail
 umask 077
-OCC_INPUT_DIRECTORY=$(mktemp -d "${TMPDIR:-/tmp}/oce-gke.XXXXXXXX")
+export TF_TARGET_DIR="$PWD"
+export OCE_CHECKOUT=/absolute/path/to/openclaw-enterprise
+run_root=${XDG_STATE_HOME:-$HOME/.local/state}/oce
+install -d -m 700 "$run_root"
+OCC_INPUT_DIRECTORY=$(mktemp -d "$run_root/gke.XXXXXXXX")
 export OCC_INPUT_DIRECTORY
 export KUBECONFIG_FILE="$OCC_INPUT_DIRECTORY/kubeconfig"
 export KUBECONFIG="$KUBECONFIG_FILE"
+export KUBECTL_KUBERC=false
 target=$(terraform output -json oce_cluster)
 name=$(jq -er '.name' <<<"$target")
 project=$(jq -er '.project_id' <<<"$target")
 zone=$(jq -er '.location' <<<"$target")
 gcloud container clusters get-credentials "$name" --project "$project" --zone "$zone" --internal-ip
 chmod 600 "$KUBECONFIG_FILE"
-CONTEXT=$(kubectl --kubeconfig "$KUBECONFIG_FILE" config current-context)
+CONTEXT=$(../../scripts/check_gke.py "$KUBECONFIG_FILE" <<<"$target")
 export CONTEXT
-kubectl --kubeconfig "$KUBECONFIG_FILE" --context "$CONTEXT" get nodes -L oce-role,kubernetes.io/arch
-kubectl --kubeconfig "$KUBECONFIG_FILE" --context "$CONTEXT" apply -f examples/storage-class.yaml
 kubectl --kubeconfig "$KUBECONFIG_FILE" --context "$CONTEXT" get storageclass
 ```
 
-Use the [placement output](../../README.md#configure-oce-placement) to set
-the node selectors and Gateway StorageClass for the OCE installation. For
-dedicated Agent claims, configure one default StorageClass that supports
-40 GiB `ReadWriteOnce` PVCs with `WaitForFirstConsumer`. For example, make
-`oce-gke-rwo` the default after clearing the default designation from any
-other class. The example retains disks after claim deletion. Verify disk
-placement and an actual mount before installing OCE.
-[GKE disk CSI](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/persistent-volumes/gce-pd-csi-driver)
+Before using Kubernetes credentials, the helper compares Terraform, the running
+GKE cluster and the isolated kubeconfig. It checks the project, zone, name,
+private API address, CA and standard auth plugin. It checks the Dataplane V2
+and Persistent Disk CSI settings, then reads the Kubernetes server version.
+Stop on a mismatch and check the workspace, endpoint, access and cluster health.
 
-Use the OCE procedure to prepare the database, routing, and secrets. GKE
-Dataplane V2 excludes Pod and Service addresses from NetworkPolicy `ipBlock`
-rules. Use the actual private control-plane endpoint for API egress and supply
-the private database destination addresses. The Kubernetes API Service IP from
-the EKS inventory procedure cannot establish API egress on GKE. Verify allowed
-and denied paths with the rendered OCE policies and check webhook admission from
-the control plane before installation.
-[GKE NetworkPolicy rules](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy#migrating_from_calico_to_gke_dataplane_v2)
+## Prepare disks and workload placement
 
-Before admitting Agents, verify the OCE security requirements on the chosen
-nodes and install any local seccomp profiles selected by the profile.
-[OCE installation](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/guides/deploy/production-installation-preparation.md)
-· [OCE Kubernetes compute requirements](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/reference/drivers/kubernetes-compute.md#requirements)
+Review any existing `oce-gke-rwo` class with its owner. If absent, create the
+supplied Gateway class. It retains balanced Persistent Disks after claim
+deletion and waits for a consumer before binding.
+
+```bash
+kubectl --kubeconfig "$KUBECONFIG_FILE" --context "$CONTEXT" create -f examples/storage-class.yaml
+```
+
+Keep one default [GCE PD CSI StorageClass](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/persistent-volumes/gce-pd-csi-driver)
+with `WaitForFirstConsumer` for dedicated Agent claims. It can differ from the
+Gateway class. Review its reclaim policy. A default with `Delete` can remove
+workspace disks when claims are deleted. Check quota and mount a
+disposable claim in each pool, including a 40 GiB dedicated workspace where
+applicable. Install and verify the selected release's node security profiles
+on every eligible Agent node, including replacements after GKE upgrades.
+
+## Prepare the OCE profile
+
+Create `$OCC_INPUT_DIRECTORY/site.json` from the
+[installation profile inputs](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/guides/deploy/installation-profiles.md#prepare-inputs).
+Supply your actual image digests, private TLS PostgreSQL, DNS, Gateway,
+certificate and proxy settings. Keep credentials in the protected OCE Secret
+inputs. Omit example placement, Gateway storage and `controlPlane.clusterCidrs`
+values so the helper can fill them. Extra node labels are preserved.
+
+```bash
+export OCC_PROFILE_INPUT="$OCC_INPUT_DIRECTORY/profile-input.json"
+../../scripts/prepare-profile --target-dir "$TF_TARGET_DIR" \
+  --gke-kubeconfig "$KUBECONFIG_FILE" \
+  --input "$OCC_INPUT_DIRECTORY/site.json" --output "$OCC_PROFILE_INPUT"
+```
+
+The helper repeats the cluster check. Each final selector must match at least
+one Ready node after excluding cordoned, deleting and hard-tainted nodes.
+Every remaining match must be in the intended pool and zone, run Linux amd64
+and kubelet 1.35 or newer, and have the PD driver registered. Repeat after
+node replacements and upgrades. The check covers the default and Gateway
+classes. It cannot predict capacity, mounts, admission or network reachability.
+
+Review the resulting private API `/32` for TCP 443. A conflicting site address
+or port stops preparation. Keep these traffic paths separate.
+
+- **API egress.** [GKE Dataplane V2](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy)
+  excludes Pod and Service addresses from `ipBlock`. Use the private control
+  plane destination. The OCE prerequisite diagnostic compares its own
+  `apiCidrs` inventory against the Service IP and EndpointSlice addresses.
+  Keep that inventory separate from the GKE Helm profile. Avoid copying
+  the Service IP, the full control-plane range or an EKS inventory. Exercise
+  API access, DNS, TLS PostgreSQL and a denied destination under the restricted
+  initialization policy. The API and Worker Pods have broader egress.
+- **Webhook ingress.** Verify admission through each prerequisite webhook.
+  Check the actual source, firewall and policy for the webhook's Pod port.
+- **Agent status.** Determine `controlPlane.pluginStatusProxySourceCidrs` from
+  observed proxy sources. With a test Agent, run the
+  [status-port checks](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/guides/operate/network-isolation.md#check-the-status-port)
+  across eligible nodes. Verify OCC diagnostics, successful operator Pod proxy
+  access on 18791 and denied native access on 8080. If GKE proxies from a Pod
+  IP, a wider CIDR cannot admit it on Dataplane V2. Resolve that compatibility
+  issue before relying on status access.
+
+Use the Node.js version and installed dependencies from the matching
+OCE checkout. Choose `codex` instead of `openclaw` for dedicated Codex and
+supply the reviewed `runtime.codexSeccompProfile`. Render into the protected
+directory with the checked kubeconfig.
+
+```bash
+cd "$OCE_CHECKOUT"
+export OCC_PROFILE=openclaw
+node scripts/render-installation-profile.ts --profile "$OCC_PROFILE" \
+  --input "$OCC_PROFILE_INPUT" --out-dir "$OCC_INPUT_DIRECTORY"
+jq -e '.ok == true' "$OCC_INPUT_DIRECTORY/preflight.json"
+```
+
+Review warnings and the paired `values.yaml` and `installation.yaml`. Follow
+[production preparation](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/guides/deploy/production-installation-preparation.md#configure-the-installation)
+in the same shell using the rendered files. Complete the shared credential and
+configuration checks, workspace access and GKE traffic checks, then use
+the matching OCC installation procedure. Verify a saved Agent and the traffic
+paths above before admitting users.
 
 ## Tear down
 
-Remove the OCE release and review retained disks, cloud load balancers, and
-external resources. Turn off `deletion_protection` in `terraform.tfvars`.
+Keep the private operator route until application cleanup finishes. Remove
+the OCE release and settle backups, retained disks, cloud load balancers and
+external resources with their owners. Return to the original Terraform
+workspace. Turn off `deletion_protection` in `terraform.tfvars`.
 Review and apply a plan containing that setting change, then review a
 destruction plan. Retained disks may continue to incur costs.
 
 ```bash
+cd "$TF_TARGET_DIR"
 terraform plan -out=unprotect.tfplan
 terraform apply unprotect.tfplan
 terraform plan -destroy -out=destroy.tfplan

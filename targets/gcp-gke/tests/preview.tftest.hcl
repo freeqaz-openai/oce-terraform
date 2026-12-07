@@ -53,6 +53,8 @@ run "plan_private_cluster" {
   assert {
     condition = (
       google_container_cluster.oce.location == "us-central1-a" &&
+      google_container_cluster.oce.release_channel[0].channel == "REGULAR" &&
+      google_container_cluster.oce.min_master_version == null &&
       google_container_cluster.oce.datapath_provider == "ADVANCED_DATAPATH" &&
       google_container_cluster.oce.private_cluster_config[0].enable_private_nodes &&
       google_container_cluster.oce.private_cluster_config[0].enable_private_endpoint &&
@@ -114,4 +116,47 @@ run "refuse_missing_secondary_range" {
   }
 
   expect_failures = [google_container_cluster.oce]
+}
+
+run "plan_selected_release_and_export_private_api" {
+  command = plan
+
+  variables {
+    enable_preview     = true
+    kubernetes_version = "1.36.2-gke.1234567"
+  }
+
+  override_resource {
+    target          = google_container_cluster.oce
+    override_during = plan
+    values = {
+      private_cluster_config = { private_endpoint = "172.16.1.2" }
+      master_auth            = { cluster_ca_certificate = "cHVibGljLWNh" }
+    }
+  }
+
+  assert {
+    condition = (
+      google_container_cluster.oce.min_master_version == var.kubernetes_version &&
+      output.oce_cluster == {
+        project_id                 = var.project_id
+        location                   = var.zone
+        name                       = var.cluster_name
+        private_endpoint           = "172.16.1.2"
+        certificate_authority_data = "cHVibGljLWNh"
+      }
+    )
+    error_message = "Use the selected release and export the exact private endpoint and public CA with the applied GKE identity."
+  }
+}
+
+run "refuse_unsupported_release" {
+  command = plan
+
+  variables {
+    enable_preview     = true
+    kubernetes_version = "1.34.9-gke.1234567"
+  }
+
+  expect_failures = [var.kubernetes_version]
 }

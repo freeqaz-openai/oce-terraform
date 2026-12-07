@@ -6,6 +6,7 @@ data "google_compute_subnetwork" "cluster" {
 resource "google_container_cluster" "oce" {
   name                     = var.cluster_name
   location                 = var.zone
+  min_master_version       = var.kubernetes_version
   network                  = data.google_compute_subnetwork.cluster.network
   subnetwork               = data.google_compute_subnetwork.cluster.self_link
   networking_mode          = "VPC_NATIVE"

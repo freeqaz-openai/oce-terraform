@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare OCE placement and, optionally, EKS API egress for a new site profile."""
+"""Prepare OCE placement and, optionally, EKS or GKE API egress for a new site profile."""
 
 import argparse
 from contextlib import ExitStack
@@ -12,6 +12,10 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_gke
 
 STORAGE = "gatewayStorageClassName"
 FIELDS = {"controlPlane": ("nodeSelector",), "runtime": ("gatewayNodeSelector", "nodeSelector", STORAGE)}
@@ -206,6 +210,9 @@ def prepare(args):
         if args.eks_inventory is not None:
             merge_eks_inventory(site["controlPlane"], args.eks_inventory, target)
         merge(site, parse_settings(terraform_output(target, "oce_placement"), placement=True))
+        if args.gke_kubeconfig is not None:
+            cluster = parse_json(terraform_output(target, "oce_cluster"), "oce_cluster")
+            check_gke.prepare(site, cluster, args.gke_kubeconfig)
 
         # Link only a complete file. A concurrent writer keeps its own output.
         staged = f".oce-profile-{secrets.token_hex(16)}.tmp"
@@ -221,8 +228,11 @@ if __name__ == "__main__":
     parser.add_argument("--target-dir", required=True, type=Path, help="Applied Terraform target directory")
     parser.add_argument("--input", required=True, type=Path, help="Site JSON file")
     parser.add_argument("--output", required=True, type=Path, help="New profile input in a private directory")
-    parser.add_argument("--eks-inventory", type=Path, metavar="FILE",
-                        help="OCE --inventory-eks JSON file whose addresses you reviewed for this target")
+    peers = parser.add_mutually_exclusive_group()
+    peers.add_argument("--gke-kubeconfig", type=Path, metavar="FILE",
+                       help="Check GKE placement and storage and use the verified private API address")
+    peers.add_argument("--eks-inventory", type=Path, metavar="FILE",
+                       help="OCE --inventory-eks JSON file whose addresses you reviewed for this target")
     os.umask(0o077)
     try:
         prepare(parser.parse_args())

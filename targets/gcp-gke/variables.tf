@@ -37,6 +37,17 @@ variable "zone" {
   }
 }
 
+variable "kubernetes_version" {
+  description = "Optional initial GKE control plane version from the zone's Regular channel. GKE still manages upgrades."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.kubernetes_version == null || can(regex("^1[.](3[5-9]|[4-9][0-9])[.][0-9]+-gke[.][0-9]+$", var.kubernetes_version))
+    error_message = "Select a full Regular channel GKE version at or above Kubernetes 1.35, or omit it to use the channel default."
+  }
+}
+
 variable "cluster_name" {
   description = "Name of the dedicated GKE cluster."
   type        = string
