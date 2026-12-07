@@ -2,8 +2,10 @@
 
 Use this Terraform reference to create a dedicated IPv4 Amazon Elastic
 Kubernetes Service (EKS) cluster for OpenClaw Enterprise (OCE). It provisions a
-VPC across two availability zones, private EC2 worker pools, EKS add-ons, and
-operator access. Finish Kubernetes and database preparation, then use the OCE
+VPC across two availability zones, private EC2 worker pools, EKS add-ons and
+operator access. You can also provision [managed PostgreSQL, RDS Proxy and
+Secrets Manager](docs/managed-services.md). Finish Kubernetes and database
+preparation, then use the OCE
 checkout and OpenClaw Control Plane (OCC) CLI for installation.
 
 Use a dedicated account or cluster approved for this evaluation. The OpenShell
@@ -99,11 +101,17 @@ the single-gateway option, then save and check a new plan. Other concurrent
 changes can still consume the remaining capacity.
 [AWS NAT gateway quotas and troubleshooting](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-troubleshooting.html#nat-gateway-troubleshooting-quota).
 
-Check the account, region, availability zones, IP ranges, node counts, and
-operator role before approval. Review charges for EKS, EC2 nodes, NAT gateways,
-the EC2 and STS interface endpoints in both zones, EBS, data processing, and
-logging. Keep state and saved plans private. For shared operation, configure an
-access-controlled remote state backend before applying.
+Check the account, region, availability zones, IP ranges, node counts,
+database settings, and operator role before approval. Review charges for EKS,
+EC2 nodes, NAT gateways, the EC2, STS, and Secrets Manager interface endpoints
+in both zones, managed RDS PostgreSQL, RDS Proxy, KMS keys, EBS, data
+processing, and logging. Keep state and saved plans private. For shared
+operation, configure an access-controlled remote state backend before applying.
+
+Managed database and secret resources are opt-in. Before enabling them,
+review [costs, roles, encryption and recovery](docs/managed-services.md).
+Use the separate managed and proxy examples linked from that guide.
+Never put a password, database URL or secret value in Terraform inputs.
 
 The Kubernetes API is private by default. Arrange HTTPS access from the VPC or
 a connected network, including on the control plane security group. If you use
@@ -282,7 +290,10 @@ Keep the receipt with the original run directory.
 
 Verify the account, region, cluster, and original state. Remove OCE workloads,
 then settle their load balancers and retained EBS volumes with their owners.
-Handle PostgreSQL cleanup through its own workflow. From the AWS EKS target directory,
+For managed services, complete [database and key retention](docs/managed-services.md#retain-data-before-removal)
+before changing deletion protection, disabling either option or destroying state.
+For an external database, coordinate cleanup with its owner.
+From the AWS EKS target directory,
 save a destruction plan and check for remaining EBS CSI volumes and Firewall Manager
 replicas. Use credentials for the plan's account. The check reads the VPC, volumes,
 and security groups. A nonzero exit means the check found matching resources or

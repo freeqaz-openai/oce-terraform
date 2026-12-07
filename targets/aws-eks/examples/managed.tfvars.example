@@ -1,0 +1,14 @@
+# Adds paid Multi-AZ RDS, backups, secret records and a two-zone interface
+# endpoint. Review the engine patch, size, costs and retention before applying.
+enable_rds_postgres     = true
+rds_postgres_version    = "18.6"
+rds_instance_class      = "db.t4g.medium"
+rds_allocated_storage   = 50
+rds_multi_az            = true
+rds_deletion_protection = true
+rds_skip_final_snapshot = false
+enable_external_secrets = true
+
+# Optional customer keys must survive cluster removal. Omit for AWS managed keys.
+# rds_kms_key_arn = "arn:aws:kms:us-east-2:123456789012:key/00000000-0000-0000-0000-000000000001"
+# secrets_kms_key_arn = "arn:aws:kms:us-east-2:123456789012:key/00000000-0000-0000-0000-000000000002"
