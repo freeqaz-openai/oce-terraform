@@ -14,3 +14,8 @@ api_public_access_cidrs = []
 # After preparing and testing policies for system services, set this to true
 # and apply the change before starting any OCE workloads.
 strict_network_policy = false
+
+# Optional Codex sandbox profile. Follow the README to put the reviewed
+# agent_seccomp_profile_json in seccomp.auto.tfvars.json. Enabling or removing
+# it replaces the Agent group. Omit agent_seccomp_profile_path to use the
+# content-addressed default.
