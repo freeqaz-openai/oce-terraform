@@ -185,3 +185,72 @@ variable "strict_network_policy" {
   type        = bool
   default     = false
 }
+
+variable "enable_rds_postgres" {
+  description = "Provision a private KMS-encrypted Amazon RDS PostgreSQL 18 instance and dedicated database subnets. Set to false to bring an external PostgreSQL database."
+  type        = bool
+  default     = true
+}
+
+variable "enable_rds_proxy" {
+  description = "Provision an Amazon RDS Proxy in front of the managed PostgreSQL instance for stable per-AZ /32 endpoints across Multi-AZ failover. Applies only when enable_rds_postgres is true."
+  type        = bool
+  default     = true
+}
+
+variable "rds_postgres_version" {
+  description = "Managed Amazon RDS PostgreSQL 18 engine version."
+  type        = string
+  default     = "18.6"
+
+  validation {
+    condition     = can(regex("^18\\.[0-9]+$", var.rds_postgres_version))
+    error_message = "Select a PostgreSQL 18 minor version, for example 18.6."
+  }
+}
+
+variable "rds_instance_class" {
+  description = "RDS DB instance class for the managed PostgreSQL instance."
+  type        = string
+  default     = "db.t4g.medium"
+
+  validation {
+    condition     = can(regex("^db\\.[a-z0-9-]+\\.[a-z0-9]+$", var.rds_instance_class))
+    error_message = "Provide a valid RDS DB instance class, for example db.t4g.medium."
+  }
+}
+
+variable "rds_allocated_storage" {
+  description = "Allocated gp3 storage in GiB for the managed PostgreSQL instance."
+  type        = number
+  default     = 50
+
+  validation {
+    condition     = var.rds_allocated_storage >= 20 && floor(var.rds_allocated_storage) == var.rds_allocated_storage
+    error_message = "Specify an integer RDS storage size of at least 20 GiB."
+  }
+}
+
+variable "rds_multi_az" {
+  description = "Deploy the managed PostgreSQL instance across both cluster availability zones."
+  type        = bool
+  default     = true
+}
+
+variable "rds_deletion_protection" {
+  description = "Prevent accidental deletion of the managed PostgreSQL instance. Set to false before destroying a disposable cluster."
+  type        = bool
+  default     = true
+}
+
+variable "rds_skip_final_snapshot" {
+  description = "Skip taking a final snapshot when destroying the managed PostgreSQL instance. Keep false for production."
+  type        = bool
+  default     = false
+}
+
+variable "enable_external_secrets" {
+  description = "Provision KMS-encrypted AWS Secrets Manager secret containers, an External Secrets Operator IRSA role, and a private secretsmanager VPC endpoint."
+  type        = bool
+  default     = true
+}

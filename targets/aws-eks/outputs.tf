@@ -27,3 +27,32 @@ output "oce_placement" {
     }
   }
 }
+
+output "oce_database" {
+  description = "Managed PostgreSQL endpoint, network placement, and master secret ARN metadata. Contains no credentials."
+  value = {
+    enabled              = var.enable_rds_postgres
+    endpoint             = var.enable_rds_postgres ? (var.enable_rds_proxy ? aws_db_proxy.postgres[0].endpoint : aws_db_instance.postgres[0].address) : null
+    direct_endpoint      = var.enable_rds_postgres ? aws_db_instance.postgres[0].address : null
+    port                 = var.enable_rds_postgres ? aws_db_instance.postgres[0].port : null
+    database_name        = var.enable_rds_postgres ? aws_db_instance.postgres[0].db_name : null
+    subnet_ids           = [for zone in sort(keys(aws_subnet.database)) : aws_subnet.database[zone].id]
+    subnet_cidrs         = [for zone in sort(keys(aws_subnet.database)) : aws_subnet.database[zone].cidr_block]
+    security_group_id    = var.enable_rds_postgres ? aws_security_group.database[0].id : null
+    master_secret_arn    = var.enable_rds_postgres ? aws_db_instance.postgres[0].master_user_secret[0].secret_arn : null
+    proxy_enabled        = var.enable_rds_postgres && var.enable_rds_proxy
+    rds_ca_bundle_region = var.aws_region
+  }
+}
+
+output "oce_secrets" {
+  description = "AWS Secrets Manager secret container names, External Secrets Operator IRSA role ARN, and private endpoint IPs. Contains no secret values."
+  value = {
+    enabled                      = var.enable_external_secrets
+    region                       = var.aws_region
+    prefix                       = local.oce_secret_prefix
+    external_secrets_role_arn    = var.enable_external_secrets ? aws_iam_role.external_secrets[0].arn : null
+    secret_names                 = { for key, secret in aws_secretsmanager_secret.oce : key => secret.name }
+    secretsmanager_endpoint_ipv4 = var.enable_external_secrets ? sort([for subnet in aws_vpc_endpoint.service["secretsmanager"].subnet_configuration : subnet.ipv4]) : []
+  }
+}

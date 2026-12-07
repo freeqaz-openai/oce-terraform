@@ -1,11 +1,18 @@
 locals {
-  # The last two /28s are outside the four larger networking subnets. Keep
+  # The last two /28s are outside the larger networking subnets. Keep
   # endpoint IPs here so worker ENIs cannot claim them during bootstrap.
   endpoint_subnets = {
     for zone, index in local.zone_indices : zone => cidrsubnet(var.vpc_cidr, 12, 4094 + index)
   }
+  endpoint_hosts = merge(
+    {
+      ec2 = 5
+      sts = 6
+    },
+    var.enable_external_secrets ? { secretsmanager = 7 } : {},
+  )
   endpoint_ipv4 = {
-    for service, host in { ec2 = 5, sts = 6 } : service => {
+    for service, host in local.endpoint_hosts : service => {
       for zone, cidr in local.endpoint_subnets : zone => cidrhost(cidr, host)
     }
   }
@@ -34,7 +41,7 @@ resource "aws_subnet" "endpoints" {
 
 resource "aws_security_group" "service_endpoints" {
   name        = "${var.cluster_name}-service-endpoints"
-  description = "HTTPS from EKS nodes to EC2 and regional STS"
+  description = "HTTPS from EKS nodes to EC2, regional STS, and Secrets Manager"
   vpc_id      = aws_vpc.this.id
 }
 
@@ -70,11 +77,12 @@ resource "aws_vpc_endpoint" "service" {
 output "system_network" {
   description = "Applied EKS identity and private destinations for the system NetworkPolicy renderer."
   value = {
-    cluster_arn       = aws_eks_cluster.this.arn
-    endpoint          = aws_eks_cluster.this.endpoint
-    ca_data           = aws_eks_cluster.this.certificate_authority[0].data
-    resolver_ipv4     = [cidrhost(aws_vpc.this.cidr_block, 2), "169.254.169.253"]
-    ec2_endpoint_ipv4 = sort([for subnet in aws_vpc_endpoint.service["ec2"].subnet_configuration : subnet.ipv4])
-    sts_endpoint_ipv4 = sort([for subnet in aws_vpc_endpoint.service["sts"].subnet_configuration : subnet.ipv4])
+    cluster_arn                  = aws_eks_cluster.this.arn
+    endpoint                     = aws_eks_cluster.this.endpoint
+    ca_data                      = aws_eks_cluster.this.certificate_authority[0].data
+    resolver_ipv4                = [cidrhost(aws_vpc.this.cidr_block, 2), "169.254.169.253"]
+    ec2_endpoint_ipv4            = sort([for subnet in aws_vpc_endpoint.service["ec2"].subnet_configuration : subnet.ipv4])
+    sts_endpoint_ipv4            = sort([for subnet in aws_vpc_endpoint.service["sts"].subnet_configuration : subnet.ipv4])
+    secretsmanager_endpoint_ipv4 = var.enable_external_secrets ? sort([for subnet in aws_vpc_endpoint.service["secretsmanager"].subnet_configuration : subnet.ipv4]) : []
   }
 }

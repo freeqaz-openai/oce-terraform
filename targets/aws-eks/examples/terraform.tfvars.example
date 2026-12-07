@@ -14,3 +14,16 @@ api_public_access_cidrs = []
 # After preparing and testing policies for system services, set this to true
 # and apply the change before starting any OCE workloads.
 strict_network_policy = false
+
+# Managed RDS PostgreSQL 18.6, RDS Proxy, and KMS-encrypted Secrets Manager
+# containers with External Secrets Operator IRSA are enabled by default.
+# Override any of these to size the database or bring your own services.
+# enable_rds_postgres     = true
+# enable_rds_proxy        = true
+# rds_postgres_version    = "18.6"
+# rds_instance_class      = "db.t4g.medium"
+# rds_allocated_storage   = 50
+# rds_multi_az            = true
+# rds_deletion_protection = true
+# rds_skip_final_snapshot = false
+# enable_external_secrets = true
