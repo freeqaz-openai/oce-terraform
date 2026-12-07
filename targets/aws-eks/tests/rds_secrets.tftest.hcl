@@ -78,21 +78,33 @@ override_resource {
 }
 
 override_resource {
-  target          = aws_kms_key.database[0]
+  target          = aws_secretsmanager_secret.oce["occ-auth"]
   override_during = plan
-  values = {
-    arn    = "arn:aws:kms:us-east-2:123456789012:key/00000000-0000-0000-0000-000000000001"
-    key_id = "00000000-0000-0000-0000-000000000001"
-  }
+  values          = { arn = "arn:aws:secretsmanager:us-east-2:123456789012:secret:oce/oce-evaluation/occ-auth-abc123" }
 }
 
 override_resource {
-  target          = aws_kms_key.secrets[0]
+  target          = aws_secretsmanager_secret.oce["occ-database"]
   override_during = plan
-  values = {
-    arn    = "arn:aws:kms:us-east-2:123456789012:key/00000000-0000-0000-0000-000000000002"
-    key_id = "00000000-0000-0000-0000-000000000002"
-  }
+  values          = { arn = "arn:aws:secretsmanager:us-east-2:123456789012:secret:oce/oce-evaluation/occ-database-abc123" }
+}
+
+override_resource {
+  target          = aws_secretsmanager_secret.oce["occ-database-ca"]
+  override_during = plan
+  values          = { arn = "arn:aws:secretsmanager:us-east-2:123456789012:secret:oce/oce-evaluation/occ-database-ca-abc123" }
+}
+
+override_resource {
+  target          = aws_secretsmanager_secret.oce["occ-private-gateway-key"]
+  override_during = plan
+  values          = { arn = "arn:aws:secretsmanager:us-east-2:123456789012:secret:oce/oce-evaluation/occ-private-gateway-key-abc123" }
+}
+
+override_resource {
+  target          = aws_secretsmanager_secret.oce["openshell-kek"]
+  override_during = plan
+  values          = { arn = "arn:aws:secretsmanager:us-east-2:123456789012:secret:oce/oce-evaluation/openshell-kek-abc123" }
 }
 
 override_resource {
@@ -138,7 +150,18 @@ variables {
   operator_role_arn  = "arn:aws:iam::123456789012:role/OceOperator"
 }
 
-run "defaults_enable_managed_rds_proxy_and_external_secrets" {
+run "managed_rds_proxy_and_external_secrets" {
+  variables {
+    enable_rds_postgres     = true
+    enable_external_secrets = true
+    rds_kms_key_arn         = "arn:aws:kms:us-east-2:123456789012:key/00000000-0000-0000-0000-000000000001"
+    secrets_kms_key_arn     = "arn:aws:kms:us-east-2:123456789012:key/00000000-0000-0000-0000-000000000002"
+    rds_proxy_application = {
+      secret_arn  = "arn:aws:secretsmanager:us-east-2:123456789012:secret:application-login-abc123"
+      kms_key_arn = "arn:aws:kms:us-east-2:123456789012:key/00000000-0000-0000-0000-000000000003"
+    }
+  }
+
   command = plan
 
   # Dedicated private DB subnets sit outside public, private, and endpoint ranges.
@@ -164,9 +187,9 @@ run "defaults_enable_managed_rds_proxy_and_external_secrets" {
       aws_db_instance.postgres[0].allocated_storage == 50 &&
       aws_db_instance.postgres[0].storage_type == "gp3" &&
       aws_db_instance.postgres[0].storage_encrypted &&
-      aws_db_instance.postgres[0].kms_key_id == aws_kms_key.database[0].arn &&
+      aws_db_instance.postgres[0].kms_key_id == var.rds_kms_key_arn &&
       aws_db_instance.postgres[0].manage_master_user_password &&
-      aws_db_instance.postgres[0].master_user_secret_kms_key_id == aws_kms_key.database[0].arn &&
+      aws_db_instance.postgres[0].master_user_secret_kms_key_id == var.rds_kms_key_arn &&
       aws_db_instance.postgres[0].password == null &&
       !aws_db_instance.postgres[0].publicly_accessible &&
       aws_db_instance.postgres[0].multi_az &&
@@ -177,7 +200,7 @@ run "defaults_enable_managed_rds_proxy_and_external_secrets" {
       aws_db_instance.postgres[0].deletion_protection &&
       !aws_db_instance.postgres[0].skip_final_snapshot &&
       aws_db_instance.postgres[0].final_snapshot_identifier == "oce-evaluation-postgres-final" &&
-      aws_kms_key.database[0].enable_key_rotation
+      !aws_db_instance.postgres[0].auto_minor_version_upgrade
     )
     error_message = "Managed PostgreSQL 18.6 must be private, Multi-AZ, KMS-encrypted, protected, and use AWS-managed Secrets Manager credentials."
   }
@@ -219,29 +242,43 @@ run "defaults_enable_managed_rds_proxy_and_external_secrets" {
     error_message = "Database and RDS Proxy security groups must restrict TCP 5432 traffic strictly between EKS, RDS Proxy, and RDS."
   }
 
-  # RDS Proxy enforces TLS and uses a policy scoped solely to the RDS master secret and DB KMS key.
+  # A proxy configured only with the master credential cannot serve the
+  # limited application role. Its read and decrypt grants must agree.
   assert {
     condition = (
-      length(aws_db_proxy.postgres) == 1 &&
       aws_db_proxy.postgres[0].engine_family == "POSTGRESQL" &&
       aws_db_proxy.postgres[0].require_tls &&
-      one(aws_db_proxy.postgres[0].auth).secret_arn == aws_db_instance.postgres[0].master_user_secret[0].secret_arn &&
-      length(aws_db_proxy_default_target_group.postgres) == 1 &&
-      length(aws_db_proxy_target.postgres) == 1 &&
+      one(aws_db_proxy.postgres[0].auth).secret_arn == var.rds_proxy_application.secret_arn &&
       aws_db_proxy_target.postgres[0].db_instance_identifier == aws_db_instance.postgres[0].identifier &&
-      jsondecode(aws_iam_role_policy.rds_proxy[0].policy).Statement[0].Action == ["secretsmanager:GetSecretValue"] &&
-      jsondecode(aws_iam_role_policy.rds_proxy[0].policy).Statement[0].Resource == [aws_db_instance.postgres[0].master_user_secret[0].secret_arn] &&
-      jsondecode(aws_iam_role_policy.rds_proxy[0].policy).Statement[1].Action == ["kms:Decrypt"] &&
-      jsondecode(aws_iam_role_policy.rds_proxy[0].policy).Statement[1].Resource == [aws_kms_key.database[0].arn]
+      jsondecode(aws_iam_role_policy.rds_proxy[0].policy).Statement == [
+        {
+          Sid      = "ReadApplicationLogin"
+          Effect   = "Allow"
+          Action   = ["secretsmanager:GetSecretValue"]
+          Resource = [var.rds_proxy_application.secret_arn]
+        },
+        {
+          Sid      = "DecryptApplicationLogin"
+          Effect   = "Allow"
+          Action   = ["kms:Decrypt"]
+          Resource = [var.rds_proxy_application.kms_key_arn]
+          Condition = {
+            StringEquals = {
+              "kms:ViaService"                  = "secretsmanager.us-east-2.amazonaws.com"
+              "kms:EncryptionContext:SecretARN" = var.rds_proxy_application.secret_arn
+            }
+          }
+        }
+      ]
     )
-    error_message = "RDS Proxy must require TLS, target the managed PostgreSQL instance, and scope IAM access strictly to the master secret and DB KMS key."
+    error_message = "Proxy must require TLS and use only the application secret and its decryption context."
   }
 
-  # Non-sensitive oce_database output points to RDS Proxy when proxy is enabled.
+  # Preserve the direct endpoint for migrations even when proxying application traffic.
   assert {
     condition = output.oce_database == {
       enabled              = true
-      endpoint             = "oce-evaluation-postgres-proxy.proxy-example.us-east-2.rds.amazonaws.com"
+      proxy_endpoint       = "oce-evaluation-postgres-proxy.proxy-example.us-east-2.rds.amazonaws.com"
       direct_endpoint      = "oce-evaluation-postgres.example.us-east-2.rds.amazonaws.com"
       port                 = 5432
       database_name        = "openclaw_enterprise"
@@ -258,18 +295,17 @@ run "defaults_enable_managed_rds_proxy_and_external_secrets" {
   # Five KMS-encrypted empty Secrets Manager shells, ESO IRSA, and secretsmanager VPC endpoint at .7.
   assert {
     condition = (
-      aws_kms_key.secrets[0].enable_key_rotation &&
       toset(keys(aws_secretsmanager_secret.oce)) == toset([
         "openshell-kek",
         "occ-database",
         "occ-auth",
         "occ-private-gateway-key",
-        "occ-installation-startup",
+        "occ-database-ca",
       ]) &&
       alltrue([
         for key, secret in aws_secretsmanager_secret.oce :
         secret.name == "oce/oce-evaluation/${key}" &&
-        secret.kms_key_id == aws_kms_key.secrets[0].arn
+        secret.kms_key_id == var.secrets_kms_key_arn
       ])
     )
     error_message = "Secrets Manager must provision all five KMS-encrypted OCE secret shells under oce/<cluster_name>/."
@@ -281,12 +317,15 @@ run "defaults_enable_managed_rds_proxy_and_external_secrets" {
       jsondecode(aws_iam_role.external_secrets[0].assume_role_policy).Statement[0].Condition.StringEquals["oidc.eks.us-east-2.amazonaws.com/id/example:sub"] == "system:serviceaccount:external-secrets:external-secrets" &&
       jsondecode(aws_iam_role.external_secrets[0].assume_role_policy).Statement[0].Condition.StringEquals["oidc.eks.us-east-2.amazonaws.com/id/example:aud"] == "sts.amazonaws.com" &&
       toset(jsondecode(aws_iam_role_policy.external_secrets[0].policy).Statement[0].Action) == toset(["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]) &&
-      jsondecode(aws_iam_role_policy.external_secrets[0].policy).Statement[0].Resource == ["arn:aws:secretsmanager:us-east-2:123456789012:secret:oce/oce-evaluation/*"] &&
+      toset(jsondecode(aws_iam_role_policy.external_secrets[0].policy).Statement[0].Resource) == toset([for secret in aws_secretsmanager_secret.oce : secret.arn]) &&
+      length(jsondecode(aws_iam_role_policy.external_secrets[0].policy).Statement) == 2 &&
+      jsondecode(aws_iam_role_policy.external_secrets[0].policy).Statement[1].Condition.StringEquals["kms:ViaService"] == "secretsmanager.us-east-2.amazonaws.com" &&
+      toset(jsondecode(aws_iam_role_policy.external_secrets[0].policy).Statement[1].Condition.StringEquals["kms:EncryptionContext:SecretARN"]) == toset([for secret in aws_secretsmanager_secret.oce : secret.arn]) &&
       !contains(jsondecode(aws_iam_role_policy.external_secrets[0].policy).Statement[0].Resource, aws_db_instance.postgres[0].master_user_secret[0].secret_arn) &&
       jsondecode(aws_iam_role_policy.external_secrets[0].policy).Statement[1].Action == ["kms:Decrypt"] &&
-      jsondecode(aws_iam_role_policy.external_secrets[0].policy).Statement[1].Resource == [aws_kms_key.secrets[0].arn]
+      jsondecode(aws_iam_role_policy.external_secrets[0].policy).Statement[1].Resource == [var.secrets_kms_key_arn]
     )
-    error_message = "ESO IRSA must be bound to external-secrets:external-secrets and scoped strictly to oce/<cluster_name>/* secrets (never the RDS master secret)."
+    error_message = "ESO IRSA must be bound to external-secrets:external-secrets and scoped strictly to the managed secrets (never the RDS master secret)."
   }
 
   assert {
@@ -297,11 +336,11 @@ run "defaults_enable_managed_rds_proxy_and_external_secrets" {
       output.oce_secrets.prefix == "oce/oce-evaluation" &&
       output.oce_secrets.external_secrets_role_arn == "arn:aws:iam::123456789012:role/oce-evaluation-ext-secrets" &&
       output.oce_secrets.secret_names == {
-        "openshell-kek"            = "oce/oce-evaluation/openshell-kek"
-        "occ-database"             = "oce/oce-evaluation/occ-database"
-        "occ-auth"                 = "oce/oce-evaluation/occ-auth"
-        "occ-private-gateway-key"  = "oce/oce-evaluation/occ-private-gateway-key"
-        "occ-installation-startup" = "oce/oce-evaluation/occ-installation-startup"
+        "openshell-kek"           = "oce/oce-evaluation/openshell-kek"
+        "occ-database"            = "oce/oce-evaluation/occ-database"
+        "occ-auth"                = "oce/oce-evaluation/occ-auth"
+        "occ-private-gateway-key" = "oce/oce-evaluation/occ-private-gateway-key"
+        "occ-database-ca"         = "oce/oce-evaluation/occ-database-ca"
       } &&
       toset(output.oce_secrets.secretsmanager_endpoint_ipv4) == toset(["10.42.255.231", "10.42.255.247"])
     )
@@ -313,8 +352,8 @@ run "rds_without_proxy_uses_direct_endpoint" {
   command = plan
 
   variables {
-    enable_rds_postgres = true
-    enable_rds_proxy    = false
+    enable_rds_postgres           = true
+    rds_final_snapshot_identifier = "unique-final-backup"
   }
 
   assert {
@@ -330,19 +369,16 @@ run "rds_without_proxy_uses_direct_endpoint" {
       length(aws_vpc_security_group_ingress_rule.rds_proxy_from_eks) == 0 &&
       length(aws_vpc_security_group_egress_rule.rds_proxy_to_database) == 0 &&
       !output.oce_database.proxy_enabled &&
-      output.oce_database.endpoint == output.oce_database.direct_endpoint
+      output.oce_database.proxy_endpoint == null &&
+      output.oce_database.direct_endpoint == aws_db_instance.postgres[0].address &&
+      aws_db_instance.postgres[0].final_snapshot_identifier == "unique-final-backup"
     )
-    error_message = "Disabling enable_rds_proxy must omit all proxy resources and fall back to the direct RDS address."
+    error_message = "Omitting proxy credentials must omit all proxy resources and fall back to the direct RDS address."
   }
 }
 
-run "opt_out_of_rds_and_external_secrets" {
+run "default_keeps_existing_foundations_unchanged" {
   command = plan
-
-  variables {
-    enable_rds_postgres     = false
-    enable_external_secrets = false
-  }
 
   assert {
     condition = (
@@ -351,8 +387,6 @@ run "opt_out_of_rds_and_external_secrets" {
       length(aws_route_table_association.database) == 0 &&
       length(aws_db_subnet_group.postgres) == 0 &&
       length(aws_db_parameter_group.postgres) == 0 &&
-      length(aws_kms_key.database) == 0 &&
-      length(aws_kms_alias.database) == 0 &&
       length(aws_security_group.database) == 0 &&
       length(aws_vpc_security_group_ingress_rule.database_from_eks) == 0 &&
       length(aws_vpc_security_group_ingress_rule.database_from_proxy) == 0 &&
@@ -369,8 +403,6 @@ run "opt_out_of_rds_and_external_secrets" {
 
   assert {
     condition = (
-      length(aws_kms_key.secrets) == 0 &&
-      length(aws_kms_alias.secrets) == 0 &&
       length(aws_secretsmanager_secret.oce) == 0 &&
       length(aws_iam_role.external_secrets) == 0 &&
       length(aws_iam_role_policy.external_secrets) == 0 &&
@@ -384,7 +416,7 @@ run "opt_out_of_rds_and_external_secrets" {
     condition = (
       output.oce_database == {
         enabled              = false
-        endpoint             = null
+        proxy_endpoint       = null
         direct_endpoint      = null
         port                 = null
         database_name        = null
@@ -446,4 +478,71 @@ run "refuse_non_integer_rds_storage" {
   }
 
   expect_failures = [var.rds_allocated_storage]
+}
+
+run "aws_managed_keys_need_no_extra_decrypt_grants" {
+  command = plan
+  variables {
+    enable_external_secrets = true
+    enable_rds_postgres     = true
+    rds_proxy_application = {
+      secret_arn = "arn:aws:secretsmanager:us-east-2:123456789012:secret:application-login-abc123"
+    }
+  }
+  assert {
+    condition = (
+      length(jsondecode(aws_iam_role_policy.external_secrets[0].policy).Statement) == 1 &&
+      length(jsondecode(aws_iam_role_policy.rds_proxy[0].policy).Statement) == 1
+    )
+    error_message = "Do not grant wildcard key access for AWS managed encryption."
+  }
+}
+
+run "reject_proxy_without_database" {
+  command = plan
+  variables {
+    rds_proxy_application = {
+      secret_arn = "arn:aws:secretsmanager:us-east-2:123456789012:secret:application-login-abc123"
+    }
+  }
+  expect_failures = [var.rds_proxy_application]
+}
+
+run "reject_rds_managed_admin_secret" {
+  command = plan
+  variables {
+    enable_rds_postgres = true
+    rds_proxy_application = {
+      secret_arn = "arn:aws:secretsmanager:us-east-2:123456789012:secret:rds!db-00000000-0000-0000-0000-000000000001-abc123"
+    }
+  }
+  expect_failures = [var.rds_proxy_application]
+}
+
+run "reject_wildcard_secret" {
+  command = plan
+  variables {
+    enable_rds_postgres = true
+    rds_proxy_application = {
+      secret_arn = "arn:aws:secretsmanager:us-east-2:123456789012:secret:*-abc123"
+    }
+  }
+  expect_failures = [var.rds_proxy_application]
+}
+
+run "reject_foreign_key" {
+  command = plan
+  variables {
+    secrets_kms_key_arn = "arn:aws:kms:us-east-2:111111111111:key/00000000-0000-0000-0000-000000000001"
+  }
+  expect_failures = [var.secrets_kms_key_arn]
+}
+
+run "reject_invalid_database_identifier" {
+  command = plan
+  variables {
+    enable_rds_postgres = true
+    cluster_name        = "2-invalid"
+  }
+  expect_failures = [var.enable_rds_postgres]
 }

@@ -67,6 +67,7 @@ variables {
 }
 
 run "private_system_service_endpoints" {
+  variables { enable_external_secrets = true }
   command = plan
 
   # Only callers with the EKS group can establish new connections to the interface.

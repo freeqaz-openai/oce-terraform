@@ -39,9 +39,10 @@ resource "aws_subnet" "endpoints" {
   }
 }
 
+# Retain the original description. Changing it replaces the shared endpoint group.
 resource "aws_security_group" "service_endpoints" {
   name        = "${var.cluster_name}-service-endpoints"
-  description = "HTTPS from EKS nodes to EC2, regional STS, and Secrets Manager"
+  description = "HTTPS from EKS nodes to EC2 and regional STS"
   vpc_id      = aws_vpc.this.id
 }
 

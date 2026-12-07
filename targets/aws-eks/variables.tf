@@ -186,16 +186,50 @@ variable "strict_network_policy" {
   default     = false
 }
 
-variable "enable_rds_postgres" {
-  description = "Provision a private KMS-encrypted Amazon RDS PostgreSQL 18 instance and dedicated database subnets. Set to false to bring an external PostgreSQL database."
-  type        = bool
-  default     = true
+locals {
+  account_region      = "${var.aws_region}:${split(":", var.operator_role_arn)[4]}"
+  kms_key_arn_pattern = "^arn:aws:kms:${local.account_region}:key/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|mrk-[0-9a-f]{32})$"
 }
 
-variable "enable_rds_proxy" {
-  description = "Provision an Amazon RDS Proxy in front of the managed PostgreSQL instance for stable per-AZ /32 endpoints across Multi-AZ failover. Applies only when enable_rds_postgres is true."
+variable "enable_rds_postgres" {
+  description = "Provision private RDS PostgreSQL 18 and dedicated database subnets."
   type        = bool
-  default     = true
+  default     = false
+  nullable    = false
+
+  validation {
+    condition     = !var.enable_rds_postgres || (can(regex("^[a-z]", var.cluster_name)) && !strcontains(var.cluster_name, "--"))
+    error_message = "For RDS choose a cluster name starting with a letter and without consecutive hyphens."
+  }
+}
+
+variable "rds_kms_key_arn" {
+  description = "Optional existing regional KMS key for database storage and its managed master secret. Retain it with your backups. Otherwise AWS manages the keys."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.rds_kms_key_arn == null || can(regex(local.kms_key_arn_pattern, var.rds_kms_key_arn))
+    error_message = "Use a KMS key ARN in the target account and region."
+  }
+}
+
+variable "rds_proxy_application" {
+  description = "Enable RDS Proxy for one application login by supplying its existing Secrets Manager ARN and, if customer-encrypted, the key ARN. Supply only metadata."
+  type = object({
+    secret_arn  = string
+    kms_key_arn = optional(string)
+  })
+  default = null
+
+  validation {
+    condition = var.rds_proxy_application == null ? true : (
+      var.enable_rds_postgres &&
+      can(regex("^arn:aws:secretsmanager:${local.account_region}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$", var.rds_proxy_application.secret_arn)) &&
+      (var.rds_proxy_application.kms_key_arn == null || can(regex(local.kms_key_arn_pattern, var.rds_proxy_application.kms_key_arn)))
+    )
+    error_message = "Enable managed PostgreSQL and supply the exact non-admin login secret ARN and any customer key ARN in this account and region."
+  }
 }
 
 variable "rds_postgres_version" {
@@ -249,8 +283,34 @@ variable "rds_skip_final_snapshot" {
   default     = false
 }
 
+variable "rds_final_snapshot_identifier" {
+  description = "Optional unused name for the final snapshot. Defaults to <cluster>-postgres-final."
+  type        = string
+  default     = null
+
+  validation {
+    condition = var.rds_final_snapshot_identifier == null ? true : (
+      can(regex("^[a-z][a-z0-9-]{0,254}$", var.rds_final_snapshot_identifier)) &&
+      !endswith(var.rds_final_snapshot_identifier, "-") && !strcontains(var.rds_final_snapshot_identifier, "--")
+    )
+    error_message = "Use a valid lowercase RDS snapshot identifier."
+  }
+}
+
 variable "enable_external_secrets" {
   description = "Provision KMS-encrypted AWS Secrets Manager secret containers, an External Secrets Operator IRSA role, and a private secretsmanager VPC endpoint."
   type        = bool
-  default     = true
+  default     = false
+  nullable    = false
+}
+
+variable "secrets_kms_key_arn" {
+  description = "Optional existing regional KMS key for the OCE secret containers. Retain it with the secrets. Otherwise Secrets Manager uses its AWS managed key."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.secrets_kms_key_arn == null || can(regex(local.kms_key_arn_pattern, var.secrets_kms_key_arn))
+    error_message = "Use a KMS key ARN in the target account and region."
+  }
 }

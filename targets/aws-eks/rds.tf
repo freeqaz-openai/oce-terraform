@@ -1,3 +1,7 @@
+locals {
+  proxy_enabled = var.rds_proxy_application != null
+}
+
 resource "aws_subnet" "database" {
   for_each = var.enable_rds_postgres ? local.zone_indices : {}
 
@@ -30,6 +34,8 @@ resource "aws_db_subnet_group" "postgres" {
   name        = "${var.cluster_name}-postgres"
   description = "Private database subnets for ${var.cluster_name} PostgreSQL"
   subnet_ids  = [for zone in sort(keys(aws_subnet.database)) : aws_subnet.database[zone].id]
+
+  depends_on = [aws_route_table_association.database]
 }
 
 resource "aws_db_parameter_group" "postgres" {
@@ -44,21 +50,6 @@ resource "aws_db_parameter_group" "postgres" {
     value        = "1"
     apply_method = "pending-reboot"
   }
-}
-
-resource "aws_kms_key" "database" {
-  count = var.enable_rds_postgres ? 1 : 0
-
-  description             = "KMS key for ${var.cluster_name} managed PostgreSQL storage and master secret"
-  enable_key_rotation     = true
-  deletion_window_in_days = 30
-}
-
-resource "aws_kms_alias" "database" {
-  count = var.enable_rds_postgres ? 1 : 0
-
-  name          = "alias/${var.cluster_name}-postgres"
-  target_key_id = aws_kms_key.database[0].key_id
 }
 
 resource "aws_security_group" "database" {
@@ -81,7 +72,7 @@ resource "aws_vpc_security_group_ingress_rule" "database_from_eks" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "database_from_proxy" {
-  count = var.enable_rds_postgres && var.enable_rds_proxy ? 1 : 0
+  count = local.proxy_enabled ? 1 : 0
 
   description                  = "PostgreSQL from RDS Proxy"
   security_group_id            = aws_security_group.database[0].id
@@ -101,9 +92,9 @@ resource "aws_db_instance" "postgres" {
   allocated_storage             = var.rds_allocated_storage
   storage_type                  = "gp3"
   storage_encrypted             = true
-  kms_key_id                    = aws_kms_key.database[0].arn
+  kms_key_id                    = var.rds_kms_key_arn
   manage_master_user_password   = true
-  master_user_secret_kms_key_id = aws_kms_key.database[0].arn
+  master_user_secret_kms_key_id = var.rds_kms_key_arn
   publicly_accessible           = false
   multi_az                      = var.rds_multi_az
   db_name                       = "openclaw_enterprise"
@@ -116,13 +107,13 @@ resource "aws_db_instance" "postgres" {
   copy_tags_to_snapshot         = true
   deletion_protection           = var.rds_deletion_protection
   skip_final_snapshot           = var.rds_skip_final_snapshot
-  final_snapshot_identifier     = var.rds_skip_final_snapshot ? null : "${var.cluster_name}-postgres-final"
+  final_snapshot_identifier     = var.rds_skip_final_snapshot ? null : coalesce(var.rds_final_snapshot_identifier, "${var.cluster_name}-postgres-final")
   ca_cert_identifier            = "rds-ca-rsa2048-g1"
-  auto_minor_version_upgrade    = true
+  auto_minor_version_upgrade    = false
 }
 
 resource "aws_iam_role" "rds_proxy" {
-  count = var.enable_rds_postgres && var.enable_rds_proxy ? 1 : 0
+  count = local.proxy_enabled ? 1 : 0
 
   name = "${var.cluster_name}-rds-proxy"
   assume_role_policy = jsonencode({
@@ -136,36 +127,34 @@ resource "aws_iam_role" "rds_proxy" {
 }
 
 resource "aws_iam_role_policy" "rds_proxy" {
-  count = var.enable_rds_postgres && var.enable_rds_proxy ? 1 : 0
+  count = local.proxy_enabled ? 1 : 0
 
   name = "${var.cluster_name}-rds-proxy-secret"
   role = aws_iam_role.rds_proxy[0].id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
-      {
-        Sid      = "ReadMasterSecret"
-        Effect   = "Allow"
-        Action   = ["secretsmanager:GetSecretValue"]
-        Resource = [aws_db_instance.postgres[0].master_user_secret[0].secret_arn]
-      },
-      {
-        Sid      = "DecryptMasterSecret"
-        Effect   = "Allow"
-        Action   = ["kms:Decrypt"]
-        Resource = [aws_kms_key.database[0].arn]
-        Condition = {
-          StringEquals = {
-            "kms:ViaService" = "secretsmanager.${var.aws_region}.amazonaws.com"
-          }
+    Statement = concat([{
+      Sid      = "ReadApplicationLogin"
+      Effect   = "Allow"
+      Action   = ["secretsmanager:GetSecretValue"]
+      Resource = [var.rds_proxy_application.secret_arn]
+      }], var.rds_proxy_application.kms_key_arn == null ? [] : [{
+      Sid      = "DecryptApplicationLogin"
+      Effect   = "Allow"
+      Action   = ["kms:Decrypt"]
+      Resource = [var.rds_proxy_application.kms_key_arn]
+      Condition = {
+        StringEquals = {
+          "kms:ViaService"                  = "secretsmanager.${var.aws_region}.amazonaws.com"
+          "kms:EncryptionContext:SecretARN" = var.rds_proxy_application.secret_arn
         }
-      },
-    ]
+      }
+    }])
   })
 }
 
 resource "aws_security_group" "rds_proxy" {
-  count = var.enable_rds_postgres && var.enable_rds_proxy ? 1 : 0
+  count = local.proxy_enabled ? 1 : 0
 
   name        = "${var.cluster_name}-rds-proxy"
   description = "PostgreSQL access from the EKS cluster to RDS Proxy"
@@ -173,7 +162,7 @@ resource "aws_security_group" "rds_proxy" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "rds_proxy_from_eks" {
-  count = var.enable_rds_postgres && var.enable_rds_proxy ? 1 : 0
+  count = local.proxy_enabled ? 1 : 0
 
   description                  = "PostgreSQL from EKS cluster security group"
   security_group_id            = aws_security_group.rds_proxy[0].id
@@ -184,7 +173,7 @@ resource "aws_vpc_security_group_ingress_rule" "rds_proxy_from_eks" {
 }
 
 resource "aws_vpc_security_group_egress_rule" "rds_proxy_to_database" {
-  count = var.enable_rds_postgres && var.enable_rds_proxy ? 1 : 0
+  count = local.proxy_enabled ? 1 : 0
 
   description                  = "PostgreSQL from RDS Proxy to managed PostgreSQL"
   security_group_id            = aws_security_group.rds_proxy[0].id
@@ -195,7 +184,7 @@ resource "aws_vpc_security_group_egress_rule" "rds_proxy_to_database" {
 }
 
 resource "aws_db_proxy" "postgres" {
-  count = var.enable_rds_postgres && var.enable_rds_proxy ? 1 : 0
+  count = local.proxy_enabled ? 1 : 0
 
   name                   = "${var.cluster_name}-postgres-proxy"
   engine_family          = "POSTGRESQL"
@@ -209,16 +198,21 @@ resource "aws_db_proxy" "postgres" {
   auth {
     auth_scheme               = "SECRETS"
     client_password_auth_type = "POSTGRES_SCRAM_SHA_256"
-    description               = "RDS-managed master secret for ${var.cluster_name} PostgreSQL"
+    description               = "Application login for ${var.cluster_name} PostgreSQL"
     iam_auth                  = "DISABLED"
-    secret_arn                = aws_db_instance.postgres[0].master_user_secret[0].secret_arn
+    secret_arn                = var.rds_proxy_application.secret_arn
   }
 
-  depends_on = [aws_iam_role_policy.rds_proxy]
+  depends_on = [
+    aws_iam_role_policy.rds_proxy,
+    aws_route_table_association.database,
+    aws_vpc_security_group_ingress_rule.database_from_proxy,
+    aws_vpc_security_group_egress_rule.rds_proxy_to_database,
+  ]
 }
 
 resource "aws_db_proxy_default_target_group" "postgres" {
-  count = var.enable_rds_postgres && var.enable_rds_proxy ? 1 : 0
+  count = local.proxy_enabled ? 1 : 0
 
   db_proxy_name = aws_db_proxy.postgres[0].name
 
@@ -230,7 +224,7 @@ resource "aws_db_proxy_default_target_group" "postgres" {
 }
 
 resource "aws_db_proxy_target" "postgres" {
-  count = var.enable_rds_postgres && var.enable_rds_proxy ? 1 : 0
+  count = local.proxy_enabled ? 1 : 0
 
   db_proxy_name          = aws_db_proxy.postgres[0].name
   target_group_name      = aws_db_proxy_default_target_group.postgres[0].name

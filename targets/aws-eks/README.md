@@ -2,10 +2,10 @@
 
 Use this Terraform reference to create a dedicated IPv4 Amazon Elastic
 Kubernetes Service (EKS) cluster for OpenClaw Enterprise (OCE). It provisions a
-VPC across two availability zones, private EC2 worker pools, EKS add-ons,
-operator access, default-on managed Amazon RDS PostgreSQL 18.6 with RDS Proxy,
-and KMS-encrypted AWS Secrets Manager containers with an External Secrets
-Operator (ESO) IRSA role. Finish Kubernetes preparation, then use the OCE
+VPC across two availability zones, private EC2 worker pools, EKS add-ons and
+operator access. You can also provision [managed PostgreSQL, RDS Proxy and
+Secrets Manager](docs/managed-services.md). Finish Kubernetes and database
+preparation, then use the OCE
 checkout and OpenClaw Control Plane (OCC) CLI for installation.
 
 Use a dedicated account or cluster approved for this evaluation. The OpenShell
@@ -75,34 +75,10 @@ in both zones, managed RDS PostgreSQL, RDS Proxy, KMS keys, EBS, data
 processing, and logging. Keep state and saved plans private. For shared
 operation, configure an access-controlled remote state backend before applying.
 
-### Managed PostgreSQL and Secrets Manager (enabled by default)
-
-By default, this target also provisions:
-
-- **Managed RDS PostgreSQL 18.6 (`enable_rds_postgres = true`)** in dedicated
-  private `/20` database subnets (`cidrsubnet(var.vpc_cidr, 4, 4..5)`), with
-  Multi-AZ (`rds_multi_az = true`), KMS storage encryption, `rds.force_ssl = 1`,
-  `manage_master_user_password = true` (AWS manages the master credential
-  directly in KMS-encrypted Secrets Manager so no database password enters
-  `terraform.tfstate`), and a security group restricting TCP 5432 to the EKS
-  cluster security group and optional RDS Proxy. Size or opt out via
-  `rds_postgres_version`, `rds_instance_class`, `rds_allocated_storage`,
-  `rds_deletion_protection`, and `rds_skip_final_snapshot`.
-- **RDS Proxy (`enable_rds_proxy = true`)** with `require_tls = true` and a
-  least-privilege IAM role scoped strictly to the RDS-managed master secret and
-  database KMS key, giving OCE stable per-AZ `/32` endpoints across Multi-AZ
-  failover. Connection metadata (endpoints, port, subnets, security group, and
-  master secret ARN only — never credentials) is exported in `oce_database`.
-- **AWS Secrets Manager containers, ESO IRSA, and private `secretsmanager` VPC
-  endpoint (`enable_external_secrets = true`)**: creates five empty
-  KMS-encrypted secret shells under `oce/<cluster_name>/*` (`openshell-kek`,
-  `occ-database`, `occ-auth`, `occ-private-gateway-key`,
-  `occ-installation-startup`) with zero secret values in Terraform state, an
-  IRSA role bound to `system:serviceaccount:external-secrets:external-secrets`
-  scoped only to `oce/<cluster_name>/*` (excluding the RDS admin master secret),
-  and deterministic `/32` `secretsmanager` interface endpoint IPs at host offset
-  `.7` in `system_network` and `oce_secrets`. Set `enable_rds_postgres = false`
-  or `enable_external_secrets = false` to bring external equivalents.
+Managed database and secret resources are opt-in. Before enabling them,
+review [costs, roles, encryption and recovery](docs/managed-services.md).
+Use the commented examples in `examples/terraform.tfvars.example`.
+Never put a password, database URL or secret value in Terraform inputs.
 
 The Kubernetes API is private by default. Arrange HTTPS access from the VPC or
 a connected network, including on the control plane security group. If you use
@@ -246,11 +222,10 @@ Keep the receipt with the original run directory.
 
 Verify the account, region, cluster, and original state. Remove OCE workloads,
 then settle their load balancers and retained EBS volumes with their owners.
-Handle PostgreSQL cleanup through its own workflow. If you used the default
-managed RDS instance on a disposable cluster, set
-`rds_deletion_protection = false` (and `rds_skip_final_snapshot = true` only
-when no final snapshot is needed) and apply that change before running a
-destroy plan. From the AWS EKS target directory,
+For managed services, complete [database and key retention](docs/managed-services.md#retain-data-before-removal)
+before changing deletion protection, disabling either option or destroying state.
+For an external database, coordinate cleanup with its owner.
+From the AWS EKS target directory,
 save a destruction plan and check for remaining EBS CSI volumes and Firewall Manager
 replicas. Use credentials for the plan's account. The check reads the VPC, volumes,
 and security groups. A nonzero exit means the check found matching resources or

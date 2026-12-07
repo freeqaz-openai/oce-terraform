@@ -32,7 +32,7 @@ output "oce_database" {
   description = "Managed PostgreSQL endpoint, network placement, and master secret ARN metadata. Contains no credentials."
   value = {
     enabled              = var.enable_rds_postgres
-    endpoint             = var.enable_rds_postgres ? (var.enable_rds_proxy ? aws_db_proxy.postgres[0].endpoint : aws_db_instance.postgres[0].address) : null
+    proxy_endpoint       = local.proxy_enabled ? aws_db_proxy.postgres[0].endpoint : null
     direct_endpoint      = var.enable_rds_postgres ? aws_db_instance.postgres[0].address : null
     port                 = var.enable_rds_postgres ? aws_db_instance.postgres[0].port : null
     database_name        = var.enable_rds_postgres ? aws_db_instance.postgres[0].db_name : null
@@ -40,7 +40,7 @@ output "oce_database" {
     subnet_cidrs         = [for zone in sort(keys(aws_subnet.database)) : aws_subnet.database[zone].cidr_block]
     security_group_id    = var.enable_rds_postgres ? aws_security_group.database[0].id : null
     master_secret_arn    = var.enable_rds_postgres ? aws_db_instance.postgres[0].master_user_secret[0].secret_arn : null
-    proxy_enabled        = var.enable_rds_postgres && var.enable_rds_proxy
+    proxy_enabled        = local.proxy_enabled
     rds_ca_bundle_region = var.aws_region
   }
 }
