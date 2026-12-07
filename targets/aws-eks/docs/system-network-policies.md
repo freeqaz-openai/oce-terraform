@@ -49,22 +49,31 @@ kube -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}'
 
 ## Render and review the policies
 
-The EKS inventory command and policy renderer require the credential owner to
-explicitly export `KUBECTL_KUBERC=false` in the operator shell. Set it only when
-the owner permits credentialed reads without kubectl preferences.
+For current OCE releases, use the credential owner's
+[approved plugin policy](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/guides/deploy/prerequisite-diagnosis.md#keep-the-credential-plugin-policy-in-force).
+Set `POLICY_FILE` to its absolute path and leave `KUBECTL_KUBERC` unset or
+`true`. The Terraform policy renderer requires a separate, command-local
+opt-out. Use that command only if the credential owner permits reads without
+kubectl preferences. Otherwise render through your approved workflow.
 
 From the AWS EKS target directory, use one of the following methods to collect the
 API address inventory. Keep the same verified kubeconfig and context throughout.
-Use the inventory command when the matching OCE checkout supports
-`--inventory-eks`. Set `OCE_CHECKOUT` to that checkout's absolute path.
+Use the inventory command when the matching OCE checkout supports both
+`--inventory-eks` and `--require-kuberc`. Otherwise use [manual discovery](#manual-discovery).
+Set `OCE_CHECKOUT` to that checkout's absolute path.
 
 ```bash
-node "$OCE_CHECKOUT/scripts/diagnose-kubernetes-prerequisites.ts" \
+KUBERC="${POLICY_FILE:?}" TMPDIR="$RUN_DIR" \
+  node "$OCE_CHECKOUT/scripts/diagnose-kubernetes-prerequisites.ts" --require-kuberc \
   --inventory-eks "$EKS_CLUSTER_ARN" --kubeconfig "$KUBECONFIG_FILE" --context "$CONTEXT" \
   > "$RUN_DIR/eks-addresses.json"
 ```
 
-For a release that predates this command, bind the older procedure to the
+After collecting the inventory, skip to [render the policies](#render-the-policies).
+
+### Manual discovery
+
+For a release missing either flag, bind the older procedure to the
 verified target in the same shell.
 
 ```bash
@@ -86,13 +95,15 @@ jq -n --arg context "$CONTEXT" --arg arn "$EKS_CLUSTER_ARN" --argjson api "$API_
   '{context: $context, eks: {clusterArn: $arn}, apiCidrs: $api}' > "$RUN_DIR/eks-addresses.json"
 ```
 
+### Render the policies
+
 The renderer verifies the inventory and kubeconfig against applied Terraform
 state. It reads the live DNS Service address and uses the Terraform output for
 the AWS endpoints and VPC resolver. If you used `--tunnel-port PORT` when
 preparing the kubeconfig, pass that same argument to the renderer.
 
 ```bash
-python3 examples/system-policies.py --inventory "$RUN_DIR/eks-addresses.json" \
+env -u KUBERC KUBECTL_KUBERC=false python3 examples/system-policies.py --inventory "$RUN_DIR/eks-addresses.json" \
   --kubeconfig "$KUBECONFIG_FILE" --context "$CONTEXT" \
   > "$RUN_DIR/system-network-policies.json"
 ```

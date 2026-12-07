@@ -15,6 +15,11 @@ api_public_access_cidrs = []
 # and apply the change before starting any OCE workloads.
 strict_network_policy = false
 
+# Optional Codex sandbox profile. Follow the README to put the reviewed
+# agent_seccomp_profile_json in seccomp.auto.tfvars.json. Enabling or removing
+# it replaces the Agent group. Omit agent_seccomp_profile_path to use the
+# content-addressed default.
+
 # Optional managed services. Check availability, costs and retention first.
 # Both options default to false. Omit key ARNs for AWS managed encryption.
 # enable_rds_postgres     = true

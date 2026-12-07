@@ -186,6 +186,54 @@ variable "strict_network_policy" {
   default     = false
 }
 
+variable "agent_seccomp_profile_json" {
+  description = "Optional reviewed Codex localhost seccomp profile JSON baked onto Agent pool nodes via AL2023 cloud-init user data. Leave null to omit custom user data."
+  type        = string
+  default     = null
+
+  validation {
+    condition = var.agent_seccomp_profile_json == null ? true : try(
+      jsondecode(var.agent_seccomp_profile_json).defaultAction == "SCMP_ACT_ERRNO" &&
+      length([for key in keys(jsondecode(var.agent_seccomp_profile_json)) : key if lower(key) == "defaultaction"]) == 1 &&
+      can(jsondecode(var.agent_seccomp_profile_json).syscalls[0].action),
+      false
+    )
+    error_message = "Supply the reviewed OCE Codex profile with defaultAction SCMP_ACT_ERRNO and a nonempty syscalls array."
+  }
+
+  validation {
+    condition = var.agent_seccomp_profile_json == null ? true : (
+      length(var.agent_seccomp_profile_json) <= 131072 &&
+      length(base64gzip(var.agent_seccomp_profile_json)) <= 10240
+    )
+    error_message = "Limit the profile to 131,072 characters and 10,240 bytes after gzip and base64 to leave room for EKS bootstrap data."
+  }
+}
+
+variable "agent_seccomp_profile_path" {
+  description = "Optional relative path under /var/lib/kubelet/seccomp for the baked Agent seccomp profile (matching OCE runtime.codexSeccompProfile). Defaults to openclaw/codex-<sha256>.json when agent_seccomp_profile_json is set."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.agent_seccomp_profile_path == null ? true : var.agent_seccomp_profile_json != null
+    error_message = "Set agent_seccomp_profile_json when configuring agent_seccomp_profile_path."
+  }
+
+  validation {
+    condition = var.agent_seccomp_profile_path == null ? true : (
+      length(var.agent_seccomp_profile_path) <= 240 &&
+      try(endswith(var.agent_seccomp_profile_path, "${sha256(var.agent_seccomp_profile_json)}.json"), false) &&
+      can(regex("^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\\.json$", var.agent_seccomp_profile_path)) &&
+      !anytrue([
+        for segment in split("/", var.agent_seccomp_profile_path) :
+        segment == "." || segment == ".." || lower(segment) == "unconfined"
+      ])
+    )
+    error_message = "Use a relative path of at most 240 characters under the kubelet seccomp root ending in <profile-sha256>.json. Use [A-Za-z0-9._/-] without traversal or unconfined segments."
+  }
+}
+
 locals {
   account_region      = "${var.aws_region}:${split(":", var.operator_role_arn)[4]}"
   kms_key_arn_pattern = "^arn:aws:kms:${local.account_region}:key/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|mrk-[0-9a-f]{32})$"

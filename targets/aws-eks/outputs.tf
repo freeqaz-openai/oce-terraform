@@ -28,6 +28,15 @@ output "oce_placement" {
   }
 }
 
+output "agent_seccomp_profile" {
+  description = "Baked Agent-pool localhost seccomp profile metadata when agent_seccomp_profile_json is configured; null otherwise."
+  value = var.agent_seccomp_profile_json == null ? null : {
+    localhost_profile = local.agent_seccomp_profile_path
+    node_path         = "/var/lib/kubelet/seccomp/${local.agent_seccomp_profile_path}"
+    sha256            = sha256(var.agent_seccomp_profile_json)
+  }
+}
+
 output "oce_database" {
   description = "Managed PostgreSQL endpoint, network placement, and master secret ARN metadata. Contains no credentials."
   value = {
