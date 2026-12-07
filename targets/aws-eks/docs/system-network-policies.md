@@ -165,9 +165,14 @@ NetworkPolicies (`global.networkPolicy.create=false`) for this restricted
 layout. Its default server policy admits all ingress. The OCE chart allows
 outbound traffic from API and worker Pods, including management traffic to
 OpenShell. The example permits that ingress on TCP 8080. Keep the OCE
-procedure for per-tenant supervisor and per-Agent Gateway grants. Do not
-grant an entire tenant namespace management access. Keep one owner for
-`oce-initialization-dns-vip` if the installation procedure also creates it.
+procedure for per-tenant supervisor and per-Agent Gateway grants. Match the
+backing namespace and its current identity. OpenShell 0.1.11 supervisor Pods
+carry `openshell.ai/boundary-role=supervisor`. Adding workload-only Agent
+labels to that selector can exclude every supervisor. Check actual policy
+endpoints and withdraw stale grants after ownership changes.
+
+If this renderer owns `oce-initialization-dns-vip`, skip its separate creation
+in the OCE procedure. Verify its selector and DNS address before bootstrap.
 
 [AWS documents limits on VPC CNI enforcement](https://docs.aws.amazon.com/eks/latest/userguide/cni-network-policy.html),
 including workload types and matching Service and container ports and names.
