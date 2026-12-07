@@ -1,0 +1,7 @@
+# Adds paid RDS Proxy capacity after provisioning the limited application
+# login. Replace the ARN with its separate record. Keep migration access direct.
+rds_proxy_application = {
+  secret_arn = "arn:aws:secretsmanager:us-east-2:123456789012:secret:application-login-abc123"
+  # Include the key ARN only for a customer-encrypted record.
+  # kms_key_arn = "arn:aws:kms:us-east-2:123456789012:key/00000000-0000-0000-0000-000000000003"
+}

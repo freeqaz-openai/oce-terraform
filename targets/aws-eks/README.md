@@ -110,7 +110,7 @@ operation, configure an access-controlled remote state backend before applying.
 
 Managed database and secret resources are opt-in. Before enabling them,
 review [costs, roles, encryption and recovery](docs/managed-services.md).
-Use the commented examples in `examples/terraform.tfvars.example`.
+Use the separate managed and proxy examples linked from that guide.
 Never put a password, database URL or secret value in Terraform inputs.
 
 The Kubernetes API is private by default. Arrange HTTPS access from the VPC or

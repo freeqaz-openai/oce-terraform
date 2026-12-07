@@ -20,24 +20,5 @@ strict_network_policy = false
 # it replaces the Agent group. Omit agent_seccomp_profile_path to use the
 # content-addressed default.
 
-# Optional managed services. Check availability, costs and retention first.
-# Both options default to false. Omit key ARNs for AWS managed encryption.
-# enable_rds_postgres     = true
-# rds_postgres_version    = "18.6"
-# rds_instance_class      = "db.t4g.medium"
-# rds_allocated_storage   = 50
-# rds_multi_az            = true
-# rds_deletion_protection = true
-# rds_skip_final_snapshot = false
-# rds_final_snapshot_identifier = "oce-evaluation-postgres-final"
-# rds_kms_key_arn = "arn:aws:kms:us-east-2:123456789012:key/00000000-0000-0000-0000-000000000001"
-#
-# enable_external_secrets = true
-# secrets_kms_key_arn = "arn:aws:kms:us-east-2:123456789012:key/00000000-0000-0000-0000-000000000002"
-#
-# Optional second apply, after creating the limited application login and
-# its separate Secrets Manager record. Omit kms_key_arn for an AWS managed key.
-# rds_proxy_application = {
-#   secret_arn  = "arn:aws:secretsmanager:us-east-2:123456789012:secret:application-login-abc123"
-#   kms_key_arn = "arn:aws:kms:us-east-2:123456789012:key/00000000-0000-0000-0000-000000000003"
-# }
+# To provision the optional paid database and secret services, see
+# docs/managed-services.md and the separate managed and proxy examples.

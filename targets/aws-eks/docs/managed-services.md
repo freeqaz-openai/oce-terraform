@@ -1,11 +1,19 @@
 # Use managed database and secret services on EKS
 
 The [EKS target](../README.md) can provision PostgreSQL and AWS Secrets
-Manager independently. Both are off by default. See the [example inputs](../examples/terraform.tfvars.example).
+Manager independently. Both are off by default.
 Budget for database instances and backups, optional proxy capacity, KMS,
 secret records and the Secrets Manager interface endpoint in both zones.
 These options have local mock plan coverage. Check service availability and
 verify the live data paths in your account.
+
+**If you applied an earlier preview**, stop before reusing that state.
+It may own KMS keys and aliases and enable the services by default. Back up
+state and explicitly keep the services you use. Transfer existing keys and
+aliases to durable ownership without deleting them. Supplying their ARNs alone
+does not remove the old destruction plan. Preserve the earlier Installation
+record, verify its replacement and review any proxy login change. Require a
+fresh plan without unintended removals or replacements before proceeding.
 
 Use AWS managed encryption keys or supply existing regional customer key
 ARNs. Keep customer keys outside this cluster's lifecycle. Check their policies,
@@ -13,11 +21,25 @@ rotation and recovery access before applying. Protect Terraform state and
 plans. Supply only metadata to Terraform. Keep secret values and database
 setup in your private operator workflow.
 
+## Enable the managed example
+
+From `targets/aws-eks`, keep the normal foundation inputs. Copy and review
+the [managed example](../examples/managed.tfvars.example) **only if you want
+both paid services**. Terraform loads the new file on every plan.
+
+```bash
+cp -n examples/managed.tfvars.example managed.auto.tfvars
+```
+
+The optional proxy needs the limited application login first. Add the
+[proxy example](../examples/proxy.tfvars.example) in the second plan below.
+For a partial setup, enable just the services you need.
+
 ## Provision PostgreSQL
 
 Set `enable_rds_postgres = true`. Check the exact engine, instance type,
 storage and zones in your region before planning. For the example defaults,
-inspect this result and stop on an empty list or missing required capabilities.
+set `AWS_REGION` to the foundation region, inspect this result and stop on an empty list or missing required capabilities.
 
 ```bash
 aws rds describe-orderable-db-instance-options --region "$AWS_REGION" \
@@ -30,7 +52,10 @@ encrypted gp3 storage, seven days of automatic backups and deletion protection.
 It uses dedicated subnets with local routes. The security group accepts TCP
 5432 from the cluster security group and, if enabled, the proxy group. This
 admits a network source shared by workloads. Enforce Pod policies and separate
-database roles. Plan minor updates explicitly and watch AWS maintenance notices.
+database roles. Check the [RDS security and release notes](https://docs.aws.amazon.com/AmazonRDS/latest/PostgreSQLReleaseNotes/postgresql-versions.html)
+and select an appropriate patched 18.x minor before deploying. The example
+matches the prior OCE reference. Plan minor updates explicitly and watch AWS
+maintenance notices.
 
 After applying, read `terraform output -json oce_database`. Use
 `master_secret_arn` only from an approved administration path with private
@@ -48,7 +73,9 @@ First provision PostgreSQL and verify both roles directly. Check
 Create a separate Secrets Manager JSON record with `username` and `password`
 for the limited application login using SCRAM. Verify its contents privately.
 Set `rds_proxy_application` to that exact ARN and its customer key ARN if used.
-Review and apply a second plan. Rotate the login and record together.
+Copy `examples/proxy.tfvars.example` to `proxy.auto.tfvars` and replace its
+example ARN before planning. Review the additional proxy cost and apply the
+second plan. Rotate the login and record together.
 
 The proxy accepts TLS from the cluster and reads only the named login record.
 Use `proxy_endpoint` only after checking target health, application session
