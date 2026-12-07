@@ -1,49 +1,14 @@
 locals {
-  control_node_selector = var.placement.controlPlane.nodeSelector
-  gateway_node_selector = var.placement.runtime.gatewayNodeSelector
-  storage_class_name    = var.placement.runtime.gatewayStorageClassName
-  rendered_dir          = var.rendered_manifest_dir != "" ? var.rendered_manifest_dir : "${path.module}/rendered"
-
-  platform_namespaces = {
-    argocd = {
-      labels = {
-        "app.kubernetes.io/part-of" = "oce-platform"
-      }
-    }
-    cert-manager = {
-      labels = {
-        "app.kubernetes.io/part-of" = "oce-platform"
-      }
-    }
-    envoy-gateway-system = {
-      labels = {
-        "app.kubernetes.io/part-of" = "oce-platform"
-      }
-    }
-    external-secrets = {
-      labels = {
-        "app.kubernetes.io/part-of" = "oce-platform"
-      }
-    }
-    agent-sandbox-system = {
-      labels = {
-        "app.kubernetes.io/part-of"          = "oce-platform"
-        "pod-security.kubernetes.io/enforce" = "restricted"
-        "pod-security.kubernetes.io/audit"   = "restricted"
-        "pod-security.kubernetes.io/warn"    = "restricted"
-      }
-    }
-    oce-system = {
-      labels = {
-        "app.kubernetes.io/part-of" = "oce-platform"
-      }
-    }
-  }
+  control = { "oce-role" = "control" }
+  namespaces = toset(concat(
+    ["argocd", "cert-manager", "envoy-gateway-system", "agent-sandbox-system", "oce-system"],
+    var.secrets.enabled ? ["external-secrets"] : [],
+  ))
 }
 
 resource "kubernetes_storage_class_v1" "encrypted_gp3" {
   metadata {
-    name = local.storage_class_name
+    name = "encrypted-gp3"
     annotations = {
       "storageclass.kubernetes.io/is-default-class" = "true"
     }
@@ -53,7 +18,6 @@ resource "kubernetes_storage_class_v1" "encrypted_gp3" {
   reclaim_policy         = "Retain"
   allow_volume_expansion = true
   volume_binding_mode    = "WaitForFirstConsumer"
-
   parameters = {
     type                        = "gp3"
     encrypted                   = "true"
@@ -62,10 +26,18 @@ resource "kubernetes_storage_class_v1" "encrypted_gp3" {
 }
 
 resource "kubernetes_namespace_v1" "platform" {
-  for_each = local.platform_namespaces
-
+  for_each = local.namespaces
   metadata {
-    name   = each.key
-    labels = each.value.labels
+    name = each.key
+    labels = each.key == "agent-sandbox-system" ? {
+      "pod-security.kubernetes.io/enforce" = "restricted"
+      "pod-security.kubernetes.io/audit"   = "restricted"
+      "pod-security.kubernetes.io/warn"    = "restricted"
+    } : {}
+  }
+
+  # Namespace deletion cascades to objects owned by Argo, operators and CSI.
+  lifecycle {
+    prevent_destroy = true
   }
 }

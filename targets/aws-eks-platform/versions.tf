@@ -10,21 +10,39 @@ terraform {
       source  = "hashicorp/kubernetes"
       version = "~> 2.36"
     }
-    local = {
-      source  = "hashicorp/local"
-      version = "~> 2.5"
-    }
   }
 }
 
+# Bind both providers before they can modify the cluster. Use the foundation
+# endpoint and CA directly. The AWS CLI issues short-lived credentials.
+locals {
+  token_args = ["--region", var.cluster.region, "eks", "get-token", "--cluster-name", var.cluster.name, "--output", "json"]
+}
+
 provider "kubernetes" {
-  config_path    = var.kubeconfig_path
-  config_context = var.kube_context
+  host                   = var.cluster.endpoint
+  cluster_ca_certificate = base64decode(var.cluster.certificate_authority_data)
+  insecure               = false
+
+  exec {
+    api_version = "client.authentication.k8s.io/v1beta1"
+    command     = "aws"
+    args        = local.token_args
+    env         = { AWS_IGNORE_CONFIGURED_ENDPOINT_URLS = "true" }
+  }
 }
 
 provider "helm" {
   kubernetes {
-    config_path    = var.kubeconfig_path
-    config_context = var.kube_context
+    host                   = var.cluster.endpoint
+    cluster_ca_certificate = base64decode(var.cluster.certificate_authority_data)
+    insecure               = false
+
+    exec {
+      api_version = "client.authentication.k8s.io/v1beta1"
+      command     = "aws"
+      args        = local.token_args
+      env         = { AWS_IGNORE_CONFIGURED_ENDPOINT_URLS = "true" }
+    }
   }
 }
