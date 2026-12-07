@@ -159,6 +159,10 @@ denies access or kubectl reports an authentication error, check the current iden
 the operator access entry, and `eks:DescribeCluster` permission.
 [AWS kubeconfig requirements](https://docs.aws.amazon.com/eks/latest/userguide/create-kubeconfig.html).
 
+For the [Argo CD evaluation path](../aws-eks-platform/), continue there now and
+skip the remaining installation steps here. The platform root owns storage
+and the controller releases. Keep this shell and the verified cluster inputs.
+
 ## 3. Prepare networking, storage, and OCE dependencies
 
 Review existing StorageClasses before creating the supplied encrypted default.

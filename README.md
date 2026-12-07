@@ -1,15 +1,15 @@
 # Terraform targets for OpenClaw Enterprise
 
-Prepare cloud infrastructure for OpenClaw Enterprise (OCE), then install OCE with the OpenClaw Control Plane (OCC) CLI from the matching release checkout.
+Prepare cloud infrastructure for OpenClaw Enterprise (OCE). Use the OpenClaw Control Plane (OCC) CLI from the matching release checkout for a Helm-managed installation. On a fresh EKS evaluation cluster, you can instead use the [Argo CD platform example](targets/aws-eks-platform/). Choose one release owner before installing.
 
 Choose a target for your cluster.
 
 | Target                               | Infrastructure                                                                                     | Verification                                                                                 |
 | ------------------------------------ | -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| [AWS EKS](targets/aws-eks/)                           | Dedicated VPC, private node pools, EKS add-ons, operator access, and encrypted storage preparation              | Earlier disposable OCE install and upgrade. Model turns and full teardown remain unverified. |
-| [AWS EKS Platform](targets/aws-eks-platform/)         | Layer-2 StorageClass, platform namespaces, cert-manager, Envoy Gateway, ESO, HA Argo CD, and Day-1 OCE GitOps  | Local mock plans and simulated bootstrap/idempotency tests. Live EKS GitOps remains unverified. |
-| [Google Cloud GKE](targets/gcp-gke/)                  | Private GKE Standard preview and node pools in an existing network                                              | Mock plans and a simulated cluster handoff. Live GKE remains unverified.                     |
-| [Azure AKS](targets/azure-aks/)                       | Preview private AKS cluster and node pools                                                                      | Local mock plans only                                                                        |
+| [AWS EKS](targets/aws-eks/)          | Dedicated VPC, private node pools, EKS add-ons, operator access, and encrypted storage preparation | Earlier disposable OCE install and upgrade. Model turns and full teardown remain unverified. |
+| [EKS with Argo CD](targets/aws-eks-platform/) | Separate platform root, controller charts and staged OCE bootstrap | Local mock plans and pinned chart renders. Live use of this Terraform path remains unverified. |
+| [Google Cloud GKE](targets/gcp-gke/) | Private GKE Standard preview and node pools in an existing network                                | Mock plans and a simulated cluster handoff. Live GKE remains unverified.                      |
+| [Azure AKS](targets/azure-aks/)      | Preview private AKS cluster and node pools                                                         | Local mock plans only                                                                        |
 
 For GKE, you can bring a subnet or start with the [optional Google network](targets/gcp-network/). It creates a dedicated VPC, subnet, Cloud Router and outbound Cloud NAT. Apply that root separately and arrange private operator access before creating the cluster. Only the cluster roots produce OCE placement settings.
 

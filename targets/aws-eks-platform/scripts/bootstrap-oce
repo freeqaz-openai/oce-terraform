@@ -1,622 +1,950 @@
 #!/usr/bin/env python3
-"""Idempotent Day-1 OCE platform & Argo CD GitOps bootstrap helper.
-
-Keeps all secret values outside Terraform state, process arguments, and logs.
-"""
+"""One operator, one fresh EKS installation, full manual Argo CD syncs."""
 
 import argparse
 import base64
+from copy import deepcopy
+import fcntl
+from hashlib import sha256
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
-import secrets
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 
-KEK_CANONICAL_RE = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=?$")
-INSTALLATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$")
-AWS_REGION_RE = re.compile(r"^[a-z]{2}-[a-z]+-[0-9]+$")
+OCE = "oce-system"
+ARGO = "argocd"
+ENVOY = "envoy-gateway-system"
+SANDBOX = "agent-sandbox-system"
+APP = "applications.argoproj.io"
+CHART = "d8a68b6edd22374a5f6abde7ab4d8265d7b577bf"
+REQUEST_SHA256 = "26816d240dddd661595ef2fa7a25e11328a7df6a93689f9c66aa46fb352c42a3"
+DIGEST = r"[^\s@]+@sha256:[0-9a-f]{64}"
+ID = r"ins_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+OPTIONS = ["ServerSideApply=true", "FailOnSharedResource=true"]
 
 
-def require_kuberc_opt_out():
-    if os.environ.get("KUBECTL_KUBERC") != "false":
-        raise ValueError(
-            "Credentialed Kubernetes operations require KUBECTL_KUBERC=false in the operator environment."
-        )
+class Stop(Exception):
+    pass
 
 
-def parse_tunnel_port(value):
-    if re.fullmatch(r"[0-9]{1,5}", value):
-        port = int(value)
-        if 1 <= port <= 65535 and port != 443:
-            return port
-    raise argparse.ArgumentTypeError("Use a nondefault HTTPS port (1-65535, except 443).")
+def require(ok, reason):
+    if not ok:
+        raise Stop(reason)
 
 
-def eks_connection(endpoint, ca, *, tunnel_port=None):
-    if tunnel_port is None:
-        return {"server": endpoint, "certificate-authority-data": ca}
-    match = re.fullmatch(r"https://([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)", endpoint)
-    if not match:
-        raise ValueError("A tunnel needs the verified EKS HTTPS hostname.")
-    return {
-        "server": f"https://127.0.0.1:{tunnel_port}",
-        "certificate-authority-data": ca,
-        "tls-server-name": match[1].lower(),
-    }
+def encode(value):
+    return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
 
 
-def verify_eks_view(view, context, arn, endpoint, ca, *, tunnel_port=None):
-    """Accept only a minified kubeconfig view matching the verified EKS cluster and stock AWS exec plugin."""
-    scopes = arn.split(":", 5)
-    if len(scopes) != 6 or scopes[0] != "arn" or scopes[2] != "eks":
-        raise ValueError("Invalid EKS cluster ARN.")
-    region = scopes[3]
-    cluster_name = scopes[5].removeprefix("cluster/")
+def private(path, *, directory=False):
+    info = path.lstat()
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    require(
+        expected(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
+        f"Use a private, owned {'directory' if directory else 'file'} for {path.name}",
+    )
+    return path
+
+
+def write(path, data):
+    with path.open("xb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def replace_record(path, data):
+    temporary = path.with_suffix(".tmp")
+    write(temporary, encode(data))
+    os.replace(temporary, path)
+
+
+def run(label, *command, data=None):
+    # Commands may handle credentials. Never echo argv, stdin, stdout or stderr on error.
     try:
-        [selected] = view["clusters"]
-        [context_entry] = view["contexts"]
-        [user_entry] = view["users"]
-        user = user_entry["user"]
-        token = user["exec"]
-        profile = os.environ.get("AWS_DEFAULT_PROFILE") or os.environ.get("AWS_PROFILE")
-        verified = (
-            view["current-context"] == context_entry["name"] == context
-            and selected["name"] == context_entry["context"]["cluster"] == arn
-            and user_entry["name"] == context_entry["context"]["user"]
-            and selected["cluster"] == eks_connection(endpoint, ca, tunnel_port=tunnel_port)
-            and set(user) == {"exec"}
-            and token["command"] == "aws"
-            and token["apiVersion"] == "client.authentication.k8s.io/v1beta1"
-            and token["args"] == [
-                "--region", region, "eks", "get-token",
-                "--cluster-name", cluster_name, "--output", "json",
-            ]
-            and (token.get("env") or []) in ([], [{"name": "AWS_PROFILE", "value": profile}])
-            and not token.get("provideClusterInfo", False)
-        )
-    except (IndexError, KeyError, TypeError, ValueError):
-        verified = False
-    if not verified:
-        raise ValueError("The kubeconfig does not match the verified EKS cluster and stock AWS token command.")
-
-
-def run_cmd(phase, *command, timeout=120, allow_failure=False):
-    """Run an external command without ever leaking stdout/stderr in raised errors."""
-    env = {
-        **os.environ,
-        "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "true",
-    }
-    try:
-        completed = subprocess.run(
+        return subprocess.run(
             command,
-            check=not allow_failure,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout,
-            env=env,
-        )
-        return completed
-    except FileNotFoundError:
-        raise ValueError(f"{phase} requires {command[0]} on PATH.") from None
-    except subprocess.TimeoutExpired:
-        raise ValueError(f"{phase} timed out after {timeout} seconds.") from None
-    except subprocess.CalledProcessError as error:
-        raise ValueError(f"{phase} failed (exit {error.returncode}).") from None
+            input=data or b"",
+            capture_output=True,
+            check=True,
+            timeout=120,
+            env={
+                **os.environ,
+                "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "true",
+                "GIT_NO_LAZY_FETCH": "1",
+                "GIT_NO_REPLACE_OBJECTS": "1",
+                "GIT_TERMINAL_PROMPT": "0",
+            },
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        raise Stop(f"{label} failed or timed out. Check the original operation and private inputs.") from None
 
 
-def read_json(phase, *command, timeout=60):
-    completed = run_cmd(phase, *command, timeout=timeout)
-    try:
-        return json.loads(completed.stdout)
-    except (UnicodeError, json.JSONDecodeError):
-        raise ValueError(f"{phase} did not return valid JSON.") from None
+def git(root, *args):
+    return run("Read pinned Git inputs", "git", "-C", str(root), *args)
 
 
-def write_private_file(path, content):
-    """Write a 0600 file atomically without exposing secret bytes."""
-    path = Path(path)
-    parent = path.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(parent, 0o700)
-    tmp_path = parent / f".{path.name}.{os.getpid()}.tmp"
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, path)
-
-
-def ensure_private_dir(path):
-    directory = Path(path)
-    if not directory.is_absolute():
-        raise ValueError("receipt_dir must be an absolute path.")
-    directory.mkdir(parents=True, exist_ok=True)
-    os.chmod(directory, 0o700)
-    return directory
-
-
-def generate_openshell_kek():
-    """Return single-line standard base64 text of 32 random bytes for OpenShell KEK."""
-    return base64.b64encode(secrets.token_bytes(32)).decode("ascii")
-
-
-def is_valid_openshell_kek(value):
-    """Match OpenShell's canonical 32-byte standard base64 check."""
-    if not isinstance(value, str):
-        return False
-    stripped = value.strip()
-    if not KEK_CANONICAL_RE.fullmatch(stripped):
-        return False
-    padded = stripped + ("=" * ((4 - len(stripped) % 4) % 4))
-    try:
-        decoded = base64.b64decode(padded, validate=True)
-    except ValueError:
-        return False
-    return len(decoded) == 32
-
-
-def build_seed_payload(logical_key):
-    if logical_key == "openshell-kek":
-        kek = generate_openshell_kek()
-        if not is_valid_openshell_kek(kek):
-            raise ValueError("Generated KEK failed canonical 32-byte base64 validation.")
-        return {"key-encryption-key": kek}
-    if logical_key == "occ-auth":
-        return {"secret": base64.b64encode(secrets.token_bytes(48)).decode("ascii")}
-    if logical_key == "occ-private-gateway-key":
-        return {"occ": secrets.token_urlsafe(48)}
-    raise ValueError(f"Unsupported generated secret key: {logical_key}")
-
-
-def seed_missing_aws_secrets(region, secret_names):
-    """Idempotently populate empty Secrets Manager containers without ever overwriting AWSCURRENT."""
-    seeded = []
-    skipped = []
-    seedable = ("openshell-kek", "occ-auth", "occ-private-gateway-key")
-    for logical_key in seedable:
-        secret_id = secret_names.get(logical_key)
-        if not secret_id:
-            continue
-        versions_doc = read_json(
-            f"Inspect AWS Secrets Manager versions for {logical_key}",
-            "aws", "secretsmanager", "list-secret-version-ids",
-            "--region", region,
-            "--secret-id", secret_id,
-            "--output", "json",
-        )
-        has_current = any(
-            "AWSCURRENT" in (entry.get("VersionStages") or [])
-            for entry in (versions_doc.get("Versions") or [])
-        )
-        if has_current:
-            skipped.append(logical_key)
-            continue
-
-        payload = build_seed_payload(logical_key)
-        with tempfile.TemporaryDirectory(prefix="oce-seed-") as tmpdir:
-            os.chmod(tmpdir, 0o700)
-            payload_file = Path(tmpdir) / "payload.json"
-            write_private_file(payload_file, json.dumps(payload))
-            run_cmd(
-                f"Seed AWS Secrets Manager value for {logical_key}",
-                "aws", "secretsmanager", "put-secret-value",
-                "--region", region,
-                "--secret-id", secret_id,
-                "--secret-string", f"file://{payload_file}",
-                "--output", "json",
-            )
-        seeded.append(logical_key)
-    return seeded, skipped
-
-
-def verify_and_stage_kubeconfig(kubeconfig_path, context, cluster_arn, endpoint, ca_data, tunnel_port, stage_dir):
-    kube = (
-        "kubectl",
-        "--kubeconfig", str(kubeconfig_path),
-        "--context", context,
-        "--request-timeout=15s",
-    )
-    view = read_json("Inspect kubeconfig view", *kube, "config", "view", "--minify", "--raw", "-o", "json")
-    verify_eks_view(view, context, cluster_arn, endpoint, ca_data, tunnel_port=tunnel_port)
-    staged = Path(stage_dir) / "kubeconfig"
-    write_private_file(staged, json.dumps(view) + "\n")
-    return (
-        "kubectl",
-        "--kubeconfig", str(staged),
-        "--context", context,
-        "--request-timeout=30s",
-    )
-
-
-def wait_for_openshell_kek(kube, oce_namespace, *, timeout_seconds=180, poll_interval=5):
-    deadline = time.monotonic() + timeout_seconds
-    while True:
-        result = run_cmd(
-            "Read openshell-kek Secret",
-            *kube, "-n", oce_namespace, "get", "secret", "openshell-kek", "-o", "json",
-            allow_failure=True,
-        )
-        if result.returncode == 0:
-            try:
-                secret_obj = json.loads(result.stdout)
-                encoded_value = (secret_obj.get("data") or {}).get("key-encryption-key", "")
-                raw_kek = base64.b64decode(encoded_value, validate=True).decode("utf-8")
-            except (UnicodeError, ValueError, json.JSONDecodeError):
-                raw_kek = ""
-            if is_valid_openshell_kek(raw_kek):
-                return
-            raise ValueError(
-                "Secret openshell-kek exists but key-encryption-key failed canonical 32-byte base64 validation."
-            )
-        if time.monotonic() >= deadline:
-            raise ValueError("Timed out waiting for External Secrets Operator to project openshell-kek.")
-        time.sleep(poll_interval)
-
-
-def get_oce_application_state(kube, argocd_namespace):
-    result = run_cmd(
-        "Read Argo CD Application oce",
-        *kube, "-n", argocd_namespace, "get", "application", "oce", "-o", "json",
-        allow_failure=True,
-    )
-    if result.returncode != 0:
-        return None
-    try:
-        app = json.loads(result.stdout)
-    except (UnicodeError, json.JSONDecodeError):
-        raise ValueError("Argo CD Application oce response was not valid JSON.") from None
-    sources = (app.get("spec") or {}).get("sources") or []
-    values_obj = {}
-    if sources:
-        values_obj = ((sources[0].get("helm") or {}).get("valuesObject")) or {}
-    argo_cfg = (values_obj.get("installation") or {}).get("argoCD") or {}
-    phase = argo_cfg.get("phase") or ""
-    installation_id = argo_cfg.get("installationId") or ""
+def kubeconfig(cluster):
+    # Do not load an ambient kubeconfig or copy a bearer token into the handoff.
     return {
-        "exists": True,
-        "phase": phase,
-        "installation_id": installation_id,
+        "apiVersion": "v1",
+        "kind": "Config",
+        "current-context": "target",
+        "contexts": [{"name": "target", "context": {"cluster": "target", "user": "operator"}}],
+        "clusters": [
+            {
+                "name": "target",
+                "cluster": {
+                    "server": cluster["endpoint"],
+                    "certificate-authority-data": cluster["certificate_authority_data"],
+                },
+            }
+        ],
+        "users": [
+            {
+                "name": "operator",
+                "user": {
+                    "exec": {
+                        "apiVersion": "client.authentication.k8s.io/v1beta1",
+                        "command": "aws",
+                        "args": [
+                            "--region",
+                            cluster["region"],
+                            "eks",
+                            "get-token",
+                            "--cluster-name",
+                            cluster["name"],
+                            "--output",
+                            "json",
+                        ],
+                    }
+                },
+            }
+        ],
     }
 
 
-def ensure_bootstrap_credentials_secret(kube, oce_namespace, receipt_dir):
-    existing = run_cmd(
-        "Check occ-bootstrap-credentials Secret",
-        *kube, "-n", oce_namespace, "get", "secret", "occ-bootstrap-credentials", "-o", "name",
-        allow_failure=True,
+def condition(obj, name):
+    return any(
+        c["type"] == name and c["status"] == "True" for c in obj.get("status", {}).get("conditions", [])
     )
-    if existing.returncode == 0:
+
+
+def one(items, description):
+    items = list(items)
+    require(len(items) == 1, f"Expected exactly one {description}")
+    return items[0]
+
+
+def wait(description, read):
+    deadline = time.monotonic() + 600
+    while time.monotonic() < deadline:
+        result = read()
+        if result:
+            return result
+        time.sleep(3)
+    raise Stop(f"Timed out waiting for {description}. Inspect the original attempt.")
+
+
+def revisions(spec):
+    sources = spec.get("sources") or [spec["source"]]
+    pins = [source["targetRevision"] for source in sources]
+    require(all(re.fullmatch("[0-9a-f]{40}", pin) for pin in pins), "Use exact Git commits")
+    require(spec["syncPolicy"] == {"syncOptions": OPTIONS}, "Require full, manual, non-pruning syncs")
+    return pins
+
+
+def operation(spec, marker):
+    # Use the destination cluster's Application API. A separate Argo CLI
+    # session can point at another installation with the same names.
+    pins = revisions(spec)
+    sync = {"syncStrategy": {"hook": {}}, "syncOptions": OPTIONS}
+    if "sources" in spec:
+        sync["revisions"] = pins
+    else:
+        sync["revision"] = pins[0]
+    return {"sync": sync, "info": [{"name": "run", "value": marker}]}
+
+
+def assert_app(live, accepted):
+    require(
+        live["metadata"]["uid"] == accepted["metadata"]["uid"]
+        and live["spec"] == accepted["spec"]
+        and not live["metadata"].get("deletionTimestamp")
+        and not live["metadata"].get("ownerReferences"),
+        "Application was replaced, changed or acquired another owner",
+    )
+
+
+def sync_patch(live, accepted, spec, marker):
+    assert_app(live, accepted)
+    last = live.get("status", {}).get("operationState") or {}
+    previous = accepted.get("status", {}).get("operationState") or {}
+    require(
+        last.get("operation", {}).get("info") == previous.get("operation", {}).get("info"),
+        "An unexpected operation intervened",
+    )
+    phase = last.get("phase")
+    require(live.get("operation") is None and phase in (None, "Succeeded"), "Resolve the previous sync first")
+    return [
+        {"op": "test", "path": "/metadata/uid", "value": live["metadata"]["uid"]},
+        {"op": "test", "path": "/metadata/resourceVersion", "value": live["metadata"]["resourceVersion"]},
+        {"op": "test", "path": "/spec", "value": accepted["spec"]},
+        {"op": "replace", "path": "/spec", "value": spec},
+        {"op": "add", "path": "/operation", "value": operation(spec, marker)},
+    ]
+
+
+def synced(live, accepted, marker):
+    assert_app(live, accepted)
+    status = live.get("status", {})
+    state = status.get("operationState") or {}
+    expected = operation(live["spec"], marker)
+    actual = state.get("operation") or {}
+    if actual.get("info") != expected["info"]:
         return False
-
-    owner_dir = ensure_private_dir(Path(receipt_dir) / "bootstrap-owner")
-    password_file = owner_dir / "admin-password"
-    service_key_file = owner_dir / "admin-service-key"
-    if not password_file.exists():
-        write_private_file(password_file, secrets.token_urlsafe(32))
-    if not service_key_file.exists():
-        write_private_file(service_key_file, secrets.token_urlsafe(48))
-
-    run_cmd(
-        "Create occ-bootstrap-credentials Secret",
-        *kube, "-n", oce_namespace, "create", "secret", "generic", "occ-bootstrap-credentials",
-        f"--from-file=admin-password={password_file}",
-        f"--from-file=admin-service-key={service_key_file}",
+    require(state.get("phase") not in ("Failed", "Error", "Terminating"), "Argo reported a failed sync")
+    if state.get("phase") != "Succeeded" or live.get("operation") is not None:
+        return False
+    sync = actual["sync"]
+    require(
+        not sync.get("prune")
+        and not sync.get("dryRun")
+        and not sync.get("resources")
+        and not sync.get("manifests")
+        and not sync.get("source")
+        and not sync.get("sources")
+        and all(sync.get(key) == value for key, value in expected["sync"].items()),
+        "The completed operation differs from the requested full sync",
     )
-    return True
-
-
-def resolve_installation_id(kube, oce_namespace):
-    """Read the authenticated installation ID published after oce-bootstrap completes."""
-    candidates = (
-        ("job", "oce-bootstrap"),
-        ("deployment", "oce-api"),
-        ("secret", "occ-installation-startup"),
+    field = "revisions" if "sources" in live["spec"] else "revision"
+    pin = expected["sync"][field]
+    require(state["syncResult"].get(field) == pin, "Argo applied unexpected revisions")
+    current = status.get("sync", {})
+    return (
+        current.get(field) == pin
+        and current.get("status") == "Synced"
+        and status.get("health", {}).get("status") == "Healthy"
+        and live
     )
-    for kind, name in candidates:
-        result = run_cmd(
-            f"Inspect {kind}/{name} for installation ID",
-            *kube, "-n", oce_namespace, "get", kind, name, "-o", "json",
-            allow_failure=True,
+
+
+def validate_job(job, installation_id):
+    require(condition(job, "Complete"), "Initialization Job did not complete")
+    spec = job["spec"]["template"]["spec"]
+    migration = one((c for c in spec["initContainers"] if c["name"] == "migration"), "migration step")["args"]
+    bootstrap = one((c for c in spec["containers"] if c["name"] == "bootstrap"), "bootstrap step")["args"]
+    require(job["metadata"]["annotations"].get("argocd.argoproj.io/sync-wave") == "-10", "Wrong Job order")
+    if installation_id:
+        require(
+            migration[-2:] == ["--require-current-for-installation", installation_id]
+            and bootstrap[-2:] == ["--verify-existing", installation_id]
+            and all(
+                v.get("secret", {}).get("secretName") != "occ-bootstrap-credentials" for v in spec["volumes"]
+            ),
+            "Expected identity-bound verification without bootstrap credentials",
         )
-        if result.returncode != 0:
-            continue
-        try:
-            obj = json.loads(result.stdout)
-        except (UnicodeError, json.JSONDecodeError):
-            continue
-        annotations = (obj.get("metadata") or {}).get("annotations") or {}
-        found = annotations.get("openclaw.dev/installation-id")
-        if isinstance(found, str) and INSTALLATION_ID_RE.fullmatch(found.strip()):
-            return found.strip()
-    raise ValueError(
-        "Could not resolve authenticated openclaw.dev/installation-id after oce-bootstrap completed."
-    )
-
-
-def collect_envoy_peer_cidrs(kube, envoy_namespace="envoy-gateway-system"):
-    pods = read_json(
-        "Read Envoy proxy Pods",
-        *kube, "-n", envoy_namespace, "get", "pods",
-        "-l", "app.kubernetes.io/managed-by=envoy-gateway,app.kubernetes.io/component=proxy",
-        "-o", "json",
-    )
-    cidrs = set()
-    for pod in pods.get("items") or []:
-        pod_ip = (pod.get("status") or {}).get("podIP")
-        if not pod_ip:
-            continue
-        try:
-            addr = ipaddress.IPv4Address(pod_ip)
-        except ValueError:
-            continue
-        cidrs.add(f"{addr}/32")
-    return sorted(cidrs)
-
-
-def retire_legacy_helm_releases(kube, oce_namespace, receipt_dir):
-    """Archive and delete any sh.helm.release.v1.oce.* Secrets so Argo CD is the sole Day-2 writer."""
-    secrets_list = read_json(
-        "List Helm release Secrets",
-        *kube, "-n", oce_namespace, "get", "secrets",
-        "-l", "owner=helm,name=oce",
-        "-o", "json",
-    )
-    items = [
-        item for item in (secrets_list.get("items") or [])
-        if str((item.get("metadata") or {}).get("name", "")).startswith("sh.helm.release.v1.oce.")
-    ]
-    if not items:
-        return []
-    archive_path = Path(receipt_dir) / "retired-helm-releases.json"
-    write_private_file(archive_path, json.dumps({"items": items}, indent=2) + "\n")
-    retired = []
-    for item in items:
-        name = item["metadata"]["name"]
-        run_cmd(
-            f"Retire legacy Helm release Secret {name}",
-            *kube, "-n", oce_namespace, "delete", "secret", name, "--ignore-not-found=true",
+    else:
+        require(
+            migration[-1:] == ["--expect-empty"] and bootstrap[-1:] == ["--require-fresh"],
+            "Expected a fresh database and first administrator",
         )
-        retired.append(name)
-    return retired
+    return job["metadata"]["uid"]
 
 
-def argocd_sync_and_wait(app_name, *, timeout_seconds=600):
-    run_cmd(f"Sync Argo CD Application {app_name}", "argocd", "app", "sync", app_name, timeout=timeout_seconds)
-    run_cmd(
-        f"Wait for Argo CD Application {app_name}",
-        "argocd", "app", "wait", app_name,
-        "--operation", "--sync", "--health",
-        "--timeout", str(timeout_seconds),
-        timeout=timeout_seconds + 30,
+def site_commit(root, remote, revision, expected):
+    require(re.fullmatch("[0-9a-f]{40}", revision), "Use the reviewed site commit")
+    require(git(root, "remote", "get-url", "origin").decode().strip() == remote, "Wrong site repository")
+    entry = git(root, "ls-tree", revision, "--", "oce/values.yaml")
+    require(entry.startswith(b"100644 blob "), "Commit a regular oce/values.yaml file")
+    require(git(root, "show", revision + ":oce/values.yaml") == expected, "Commit the exact staged site file")
+
+
+def application(template, values, revision, installation_id):
+    app = deepcopy(template)
+    chart, site = app["spec"]["sources"]
+    require(chart["targetRevision"] == CHART, "Keep the reviewed OCE chart fixed")
+    site["targetRevision"] = revision
+    protected = chart["helm"]["valuesObject"]
+    phase = "verify" if installation_id else "bootstrap"
+    require(
+        values["installation"]["argoCD"] == {"phase": phase}
+        and values["worker"]["replicaCount"] == int(bool(installation_id)),
+        "Wrong activation settings",
+    )
+    protected["installation"] = deepcopy(values["installation"])
+    protected["installation"]["argoCD"]["installationId"] = installation_id
+    protected["worker"] = values["worker"]
+    protected["controlPlane"] = {"installationChecksum": values["controlPlane"]["installationChecksum"]}
+    protected["gatewayRouting"] = {"envoyImage": values["gatewayRouting"]["envoyImage"]}
+    protected["channelEgress"] = {"enabled": False}
+    return app
+
+
+def secret(name, data, installation_id=""):
+    metadata = {"name": name, "namespace": OCE}
+    if installation_id:
+        metadata["annotations"] = {"openclaw.dev/installation-id": installation_id}
+    return {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": metadata,
+        "immutable": True,
+        "data": {key: base64.b64encode(value).decode() for key, value in data.items()},
+    }
+
+
+def credentials(path):
+    data = private(path).read_bytes()
+    require(data and data == data.strip(), "Use a nonempty credential without surrounding whitespace")
+    return data
+
+
+def pin_policy(source, directory):
+    # Preserve the credential owner's exact policy. Reject preferences that
+    # can rewrite a kubectl invocation or silently select another plugin mode.
+    require(
+        source.is_absolute()
+        and os.environ.get("KUBECTL_KUBERC", "true") == "true"
+        and os.environ.get("KUBERC", str(source)) == str(source),
+        "Select the approved absolute kuberc path with preferences enabled",
+    )
+    info = source.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_size <= 65536, "Expected a regular kuberc policy file")
+    text = source.read_text()
+    policy = json.loads(text)
+    required = {"apiVersion", "kind", "credentialPluginPolicy", "credentialPluginAllowlist"}
+    entries = policy.get("credentialPluginAllowlist")
+    require(
+        set(policy) == required
+        and policy["apiVersion"] == "kubectl.config.k8s.io/v1beta1"
+        and policy["kind"] == "Preference"
+        and policy["credentialPluginPolicy"] == "Allowlist"
+        and isinstance(entries, list)
+        and entries
+        and all(
+            isinstance(entry, dict)
+            and set(entry) == {"name"}
+            and re.fullmatch(r"/?[A-Za-z0-9._+-]+(?:/[A-Za-z0-9._+-]+)*", entry["name"])
+            and not set(entry["name"].split("/")) & {".", ".."}
+            for entry in entries
+        )
+        and re.sub(r"[ \t\r\n]", "", text) == json.dumps(policy, separators=(",", ":")),
+        "Use the approved policy-only v1beta1 JSON allowlist. Stop if policy denies execution.",
+    )
+    path = directory / "kuberc"
+    write(path, text.encode())
+    return path
+
+
+class Cluster:
+    def __init__(self, config, policy, directory, checkpoint):
+        self.checkpoint = checkpoint
+        policy = pin_policy(policy, directory)
+        path = directory / "kubeconfig"
+        write(path, encode(kubeconfig(config["cluster"])))
+        self.command = [
+            "kubectl",
+            "--kuberc",
+            str(policy),
+            "--kubeconfig",
+            str(path),
+            "--context",
+            "target",
+            "--request-timeout=100s",
+        ]
+        version = json.loads(self.call("", "version", "--client", "-o", "json"))["clientVersion"]
+        require(
+            version["gitVersion"] in ("v1.35.0", "v1.36.2", "v1.36.4")
+            and version["platform"] == "linux/amd64",
+            "Use a stock Linux amd64 kubectl qualified by the OCE plugin policy guide",
+        )
+        expected = {ARGO, OCE, SANDBOX, ENVOY, "cert-manager"}
+        if config["secret_store"]:
+            expected.add("external-secrets")
+        require(set(config["namespaces"]) == expected, "Incomplete namespace handoff")
+        for namespace, uid in config["namespaces"].items():
+            require(
+                uid and self.get("", "namespace", namespace)["metadata"]["uid"] == uid,
+                "The destination namespace no longer matches Terraform",
+            )
+
+    def call(self, ns, *args, data=None):
+        namespace = ["-n", ns] if ns else []
+        return run("kubectl " + " ".join(args[:2]), *self.command, *namespace, *args, data=data)
+
+    def get(self, ns, kind, name, optional=False):
+        raw = self.call(ns, "get", kind, name, "-o", "json", *(["--ignore-not-found"] if optional else []))
+        return json.loads(raw) if raw else None
+
+    def absent(self, ns, kind, *names):
+        for name in names:
+            require(
+                not self.call(ns, "get", kind, name, "--ignore-not-found", "-o", "name").strip(),
+                f"Existing {kind}/{name}. Preserve its owner.",
+            )
+
+    def no_helm(self, ns, release):
+        for kind in ("secrets", "configmaps"):
+            records = self.call(ns, "get", kind, "-l", f"owner=helm,name={release}", "-o", "name")
+            require(not records.strip(), f"Existing Helm history for {release}. Keep its owner.")
+
+    def create(self, manifest):
+        meta = manifest["metadata"]
+        self.checkpoint("create", manifest["kind"], meta.get("namespace", ""), meta.get("name", ""))
+        return json.loads(self.call("", "create", "-f", "-", "-o", "json", data=encode(manifest)))
+
+    def ready(self, ns, kind, name, status="Ready"):
+        return wait(f"{kind}/{name}", lambda: condition(self.get(ns, kind, name), status))
+
+    def rollout(self, ns, name):
+        self.call(ns, "rollout", "status", name, "--timeout=90s")
+
+    def sync(self, app, accepted, directory):
+        name = app["metadata"]["name"]
+        live = self.get(ARGO, APP, name)
+        marker = directory.name
+        patch = sync_patch(live, accepted, app["spec"], marker)
+        path = directory / f"{name}-patch.json"
+        write(path, encode(patch))
+        self.checkpoint("patch", APP, ARGO, name)
+        updated = json.loads(
+            self.call(ARGO, "patch", APP, name, "--type=json", "--patch-file", str(path), "-o", "json")
+        )
+        write(directory / f"{name}-accepted.json", encode(updated))
+        assert_app(updated, {"metadata": accepted["metadata"], "spec": app["spec"]})
+
+        def observe():
+            observed = self.get(ARGO, APP, name)
+            replace_record(directory / f"{name}-observed.json", observed)
+            return synced(observed, updated, marker)
+
+        result = wait(f"full sync of {name}", observe)
+        write(directory / f"{name}-result.json", encode(result))
+        return result
+
+
+def create_and_sync(k, app, directory):
+    # Let Argo render and discover each target before granting a sync. Even
+    # resources without Helm history or an Argo tracking label can have owners.
+    name = app["metadata"]["name"]
+    accepted = k.create(app)
+    write(directory / f"{name}-created.json", encode(accepted))
+    require(accepted["spec"] == app["spec"], "Unexpected Application admission change")
+
+    def compared():
+        live = k.get(ARGO, APP, name)
+        assert_app(live, accepted)
+        replace_record(directory / f"{name}-comparison.json", live)
+        status = live.get("status", {})
+        # Discovery and the project cache can lag immediately after creation.
+        # Never grant a sync while Argo reports a comparison or project error.
+        if any(c.get("type", "").endswith("Error") for c in status.get("conditions", [])):
+            return False
+        sync = status.get("sync", {})
+        pins = sync.get("revisions") or [sync.get("revision")]
+        return pins == revisions(app["spec"]) and status.get("resources")
+
+    for resource in wait(f"initial comparison of {name}", compared):
+        kind = resource["kind"].lower()
+        if resource.get("group"):
+            kind += "." + resource["group"]
+        k.absent(resource.get("namespace", ""), kind, resource["name"])
+    return k.sync(app, accepted, directory)
+
+
+def check_secret(k, name, keys):
+    obj = k.get(OCE, "secret", name)
+    for key in keys:
+        require(obj["data"].get(key), f"Missing field in Secret/{name}")
+    if name == "openshell-kek":
+        text = base64.b64decode(obj["data"]["key-encryption-key"], validate=True)
+        raw = base64.b64decode(text, validate=True)
+        require(len(raw) == 32 and base64.b64encode(raw) == text, "Invalid OpenShell key encoding")
+    return {"uid": obj["metadata"]["uid"], "version": obj["metadata"]["resourceVersion"]}
+
+
+def external_secret(k, config, name, keys):
+    if config["secret_store"]:
+        k.absent(OCE, "secret", name)
+        k.create(config["mappings"][name])
+        k.ready(OCE, "externalsecret.external-secrets.io", name)
+    return check_secret(k, name, keys)
+
+
+def dependencies(k, config, state, directory):
+    apps = config["applications"]
+    k.absent(ARGO, APP, "agent-sandbox", "openshell-gateway", "oce")
+    k.absent(ARGO, "appprojects.argoproj.io", "oce", "oce-control-plane")
+    k.absent("", "gatewayclass.gateway.networking.k8s.io", "eg")
+    k.absent(OCE, "statefulset", "openshell-gateway")
+    k.absent(OCE, "job", "openshell-gateway-certgen")
+    require(not k.call(OCE, "get", "pvc", "-o", "name").strip(), "Preserve existing OpenShell storage")
+    k.absent(SANDBOX, "deployment", "agent-sandbox-controller")
+    k.absent(OCE, "secret", "openshell-server-tls", "openshell-client-tls", "openshell-jwt-signing-key")
+    k.no_helm(SANDBOX, "agent-sandbox")
+    k.no_helm(OCE, "openshell-gateway")
+    crds = json.loads(k.call("", "get", "crd", "-o", "json"))["items"]
+    require(
+        not any(d["spec"]["group"].endswith("agents.x-k8s.io") for d in crds),
+        "Existing Sandbox APIs. Keep the current owner.",
+    )
+    k.create(config["gateway_class"])
+    k.ready("", "gatewayclass.gateway.networking.k8s.io", "eg", "Accepted")
+    if config["secret_store"]:
+        k.create(config["secret_store"])
+        k.ready(OCE, "secretstore.external-secrets.io", "oce")
+    state["secrets"] = {"openshell-kek": external_secret(k, config, "openshell-kek", ["key-encryption-key"])}
+    k.create(apps["project"])
+    state["sandbox"] = create_and_sync(k, apps["agent-sandbox"], directory)
+    k.rollout(SANDBOX, "deployment/agent-sandbox-controller")
+
+    def discovered():
+        crd = k.get("", "crd", "sandboxes.agents.x-k8s.io")
+        if not condition(crd, "Established") or not crd["spec"].get("conversion", {}).get("webhook", {}).get(
+            "clientConfig", {}
+        ).get("caBundle"):
+            return False
+        api = json.loads(k.call("", "get", "--raw", "/apis/agents.x-k8s.io/v1beta1"))
+        endpoints = json.loads(
+            k.call(
+                SANDBOX,
+                "get",
+                "endpointslices",
+                "-l",
+                "kubernetes.io/service-name=agent-sandbox-webhook-service",
+                "-o",
+                "json",
+            )
+        )
+        return any(r["name"] == "sandboxes" for r in api["resources"]) and any(
+            e.get("conditions", {}).get("ready") for s in endpoints["items"] for e in s["endpoints"]
+        )
+
+    wait("Sandbox API discovery and conversion webhook", discovered)
+    state["openshell"] = create_and_sync(k, apps["openshell-gateway"], directory)
+    k.rollout(OCE, "statefulset/openshell-gateway")
+    for name in ("openshell-server-tls", "openshell-client-tls", "openshell-jwt-signing-key"):
+        state["secrets"][name] = check_secret(k, name, [])
+
+
+def check_dependencies(k, state):
+    for key in ("sandbox", "openshell"):
+        expected = state[key]
+        live = k.get(ARGO, APP, expected["metadata"]["name"])
+        require(synced(live, expected, state["dependencies_run"]), "Dependency sync changed or is unhealthy")
+    for name, identity in state["secrets"].items():
+        require(check_secret(k, name, []) == identity, f"Secret/{name} changed")
+
+
+def fresh(k):
+    k.no_helm(OCE, "oce")
+    k.absent(ARGO, APP, "oce")
+    k.absent(ARGO, "appprojects.argoproj.io", "oce-control-plane")
+    k.absent(OCE, "job", "oce-initialization", "oce-bootstrap", "oce-verify")
+    k.absent(OCE, "deployment", "openclaw-enterprise-api", "openclaw-enterprise-worker")
+    k.absent(OCE, "gateway.gateway.networking.k8s.io", "oce-agent-gateways")
+    k.absent("", "namespace", "oce-installation-secrets-701fc2992ed5caa")
+
+
+def stage(k, state, data, values, installation, installation_id):
+    phase = "verify" if installation_id else "bootstrap"
+    name = "occ-installation-r2" if installation_id else "occ-installation-startup"
+    raw = encode(installation)
+    obj = k.create(secret(name, {"installation.yaml": raw}, installation_id))
+    values["installation"].update(secretName=name, argoCD={"phase": phase})
+    values["controlPlane"]["installationChecksum"] = sha256(raw).hexdigest()
+    values["worker"]["replicaCount"] = int(bool(installation_id))
+    content = encode(values)
+    write(data / f"{phase}-values.yaml", content)
+    write(data / f"{phase}-installation.json", raw)
+    state[phase] = {
+        "secret": name,
+        "uid": obj["metadata"]["uid"],
+        "checksum": sha256(raw).hexdigest(),
+        "values": sha256(content).hexdigest(),
+    }
+    print(
+        f"Review only {phase}-values.yaml for publication as oce/values.yaml in the private site repository."
     )
 
 
-def parse_args(argv):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cluster-arn", default=os.environ.get("OCE_CLUSTER_ARN", ""))
-    parser.add_argument("--cluster-endpoint", default=os.environ.get("OCE_CLUSTER_ENDPOINT", ""))
-    parser.add_argument("--cluster-ca", default=os.environ.get("OCE_CLUSTER_CA_DATA", ""))
-    parser.add_argument("--kubeconfig", default=os.environ.get("OCE_KUBECONFIG", ""))
-    parser.add_argument("--context", default=os.environ.get("OCE_KUBE_CONTEXT", ""))
-    parser.add_argument("--receipt-dir", default=os.environ.get("OCE_RECEIPT_DIR", ""))
-    parser.add_argument("--manifest-dir", default=os.environ.get("OCE_MANIFEST_DIR", ""))
-    parser.add_argument("--tunnel-port", type=parse_tunnel_port, default=None)
-    parser.add_argument("--secrets-region", default=os.environ.get("OCE_SECRETS_REGION", ""))
-    parser.add_argument("--secrets-map-json", default=os.environ.get("OCE_SECRETS_MAP_JSON", "{}"))
-    parser.add_argument("--argocd-namespace", default="argocd")
-    parser.add_argument("--oce-namespace", default="oce-system")
-    parser.add_argument("--check-only", "--dry-run", dest="dry_run", action="store_true")
-    args = parser.parse_args(argv)
-
-    missing = [
-        name for name, value in (
-            ("--cluster-arn", args.cluster_arn),
-            ("--cluster-endpoint", args.cluster_endpoint),
-            ("--cluster-ca", args.cluster_ca),
-            ("--kubeconfig", args.kubeconfig),
-            ("--context", args.context),
-            ("--receipt-dir", args.receipt_dir),
-            ("--manifest-dir", args.manifest_dir),
+def installation_file(k, record, installation_id):
+    obj = k.get(OCE, "secret", record["secret"])
+    raw = base64.b64decode(obj["data"]["installation.yaml"], validate=True)
+    require(
+        obj["metadata"]["uid"] == record["uid"]
+        and obj.get("immutable") is True
+        and sha256(raw).hexdigest() == record["checksum"],
+        "Installation Secret changed",
+    )
+    if installation_id:
+        require(
+            obj["metadata"]["annotations"].get("openclaw.dev/installation-id") == installation_id,
+            "Installation annotation changed",
         )
-        if not value
-    ]
-    if missing:
-        raise ValueError(f"Missing required arguments: {', '.join(missing)}")
+    return json.loads(raw)
 
-    try:
-        secrets_map = json.loads(args.secrets_map_json or "{}")
-    except json.JSONDecodeError:
-        raise ValueError("--secrets-map-json must be a JSON object.") from None
-    if not isinstance(secrets_map, dict) or not all(
-        isinstance(k, str) and isinstance(v, str) for k, v in secrets_map.items()
+
+def site_values(data, state, phase):
+    content = private(data / f"{phase}-values.yaml").read_bytes()
+    require(sha256(content).hexdigest() == state[phase]["values"], "Staged site settings changed")
+    return content
+
+
+def prepare(k, config, state, data, run_dir, owner):
+    fresh(k)
+    k.absent(OCE, "secret", "occ-bootstrap-credentials", "occ-installation-startup", "occ-installation-r2")
+    values = json.loads(private(run_dir / "values.json").read_bytes())
+    installation = json.loads(private(run_dir / "installation.json").read_bytes())
+    images = installation["drivers"]["compute"]["configuration"]["images"]
+    require(
+        images["requireImmutableDigest"] is True
+        and all(re.fullmatch(DIGEST, images[n]) for n in ("agent", "gateway")),
+        "Use immutable runtime and gateway images",
+    )
+    expected = config["applications"]["occ/application"]["spec"]["sources"][0]["helm"]["valuesObject"]
+    require(
+        values.pop("images") == expected["images"]
+        and values["channelEgress"] == {"enabled": False}
+        and values["worker"]["replicaCount"] == 0
+        and not values.get("preprovisionedNamespace")
+        and values["installation"]["key"] == "installation.yaml"
+        and values["bootstrap"]["credentials"]["secretName"] == "occ-bootstrap-credentials",
+        "Use the reviewed quickstart settings, fixed images, disabled channels and zero workers",
+    )
+    values["gatewayRouting"]["envoyImage"] = config["envoy_image"]
+    inputs = {name: credentials(owner / name) for name in ("admin-password", "admin-service-key")}
+    for name, keys in (
+        ("occ-database", ["application-url", "migration-url"]),
+        ("occ-database-ca", ["ca.pem"]),
+        ("occ-auth", ["secret"]),
+        ("occ-private-gateway-key", ["occ"]),
     ):
-        raise ValueError("--secrets-map-json must map secret keys to AWS Secrets Manager names.")
-
-    secrets_enabled = os.environ.get("OCE_SECRETS_ENABLED", "true").lower() != "false" and bool(secrets_map)
-    if secrets_enabled and not AWS_REGION_RE.fullmatch(args.secrets_region or ""):
-        raise ValueError("Provide a valid --secrets-region when --secrets-map-json is populated.")
-
-    return args, secrets_enabled, secrets_map
+        state["secrets"][name] = external_secret(k, config, name, keys)
+    state["credentials_uid"] = k.create(secret("occ-bootstrap-credentials", inputs))["metadata"]["uid"]
+    stage(k, state, data, values, installation, "")
 
 
-def validate_manifest_files(manifest_dir, secrets_enabled):
-    root = Path(manifest_dir)
-    required = ["gatewayclass-eg.yaml", "argocd-dependencies.yaml", "argocd-oce.yaml"]
-    if secrets_enabled:
-        required.append("external-secrets.yaml")
-    files = {}
-    for name in required:
-        candidate = root / name
-        if not candidate.is_file():
-            raise ValueError(f"Required rendered manifest is missing: {candidate}")
-        files[name] = candidate
-    return files
+def envoy_peers(k, image):
+    service = k.get(ENVOY, "service", "occ-gateway-362888b35fce")
+    labels = {
+        "gateway.envoyproxy.io/owning-gateway-name": "oce-agent-gateways",
+        "gateway.envoyproxy.io/owning-gateway-namespace": OCE,
+    }
+    selector = service["spec"]["selector"]
+    require(selector and labels.items() <= service["metadata"]["labels"].items(), "Unexpected Envoy Service")
+    query = ",".join(f"{key}={value}" for key, value in sorted(selector.items()))
+    pods = json.loads(k.call(ENVOY, "get", "pods", "-l", query, "-o", "json"))["items"]
+    addresses = set()
+    for pod in pods:
+        if pod["metadata"].get("deletionTimestamp") or not condition(pod, "Ready"):
+            continue
+        require(
+            labels.items() <= pod["metadata"]["labels"].items()
+            and any(c["name"] == "envoy" and c["image"] == image for c in pod["spec"]["containers"]),
+            "Unexpected ready Envoy peer",
+        )
+        addresses.add(str(ipaddress.IPv4Address(pod["status"]["podIP"])) + "/32")
+    require(addresses, "No verified Envoy peers")
+    return sorted(addresses)
 
 
-def main(argv=None):
-    try:
-        require_kuberc_opt_out()
-        args, secrets_enabled, secrets_map = parse_args(sys.argv[1:] if argv is None else argv)
-        manifests = validate_manifest_files(args.manifest_dir, secrets_enabled)
+def verify_workloads(k, config, record, active):
+    template = config["applications"]["occ/application"]
+    image = template["spec"]["sources"][0]["helm"]["valuesObject"]["images"]["controller"]
+    for name in ("api", "worker"):
+        deployment = "openclaw-enterprise-" + name
+        k.rollout(OCE, "deployment/" + deployment)
+        obj = k.get(OCE, "deployment", deployment)
+        pod = obj["spec"]["template"]
+        container = one((c for c in pod["spec"]["containers"] if c["name"] == name), name)
+        volume = one(
+            (v for v in pod["spec"]["volumes"] if v["name"] == "installation-startup"), "Installation mount"
+        )
+        require(
+            container["image"] == image
+            and volume["secret"]["secretName"] == record["secret"]
+            and pod["metadata"]["annotations"]["openclaw.dev/installation-checksum"] == record["checksum"]
+            and obj["spec"]["replicas"] == (1 if name == "api" else int(active)),
+            f"Unexpected {name} rollout",
+        )
+        if name == "api":
+            api_uid = obj["metadata"]["uid"]
+    return api_uid, image
 
-        with tempfile.TemporaryDirectory(prefix="oce-bootstrap-") as stage_dir:
-            os.chmod(stage_dir, 0o700)
-            kube = verify_and_stage_kubeconfig(
-                args.kubeconfig,
-                args.context,
-                args.cluster_arn,
-                args.cluster_endpoint,
-                args.cluster_ca,
-                args.tunnel_port,
-                stage_dir,
-            )
 
-            app_state = get_oce_application_state(kube, args.argocd_namespace)
-            if args.dry_run:
-                plan = {
-                    "mode": "dry-run",
-                    "clusterArn": args.cluster_arn,
-                    "context": args.context,
-                    "secretsEnabled": secrets_enabled,
-                    "manifests": sorted(manifests.keys()),
-                    "alreadyVerified": bool(
-                        app_state and app_state["phase"] == "verify" and app_state["installation_id"]
+def authenticated_id(k, api_uid, image, helper, owner):
+    pods = json.loads(
+        k.call(
+            OCE,
+            "get",
+            "pods",
+            "-l",
+            "app.kubernetes.io/instance=oce,app.kubernetes.io/component=api",
+            "-o",
+            "json",
+        )
+    )["items"]
+    pod = one(
+        (p for p in pods if not p["metadata"].get("deletionTimestamp") and condition(p, "Ready")),
+        "ready API Pod",
+    )
+    replica = one(
+        (r for r in pod["metadata"]["ownerReferences"] if r.get("controller") and r["kind"] == "ReplicaSet"),
+        "API ReplicaSet",
+    )
+    rs = k.get(OCE, "replicaset", replica["name"])
+    require(
+        rs["metadata"]["uid"] == replica["uid"]
+        and any(
+            r.get("controller") and r["kind"] == "Deployment" and r["uid"] == api_uid
+            for r in rs["metadata"]["ownerReferences"]
+        )
+        and any(c["name"] == "api" and c["image"] == image for c in pod["spec"]["containers"]),
+        "API Pod does not belong to the pinned Deployment",
+    )
+    payload = {
+        "method": "GET",
+        "path": "/installation",
+        "ip": str(ipaddress.IPv4Address(pod["status"]["podIP"])),
+        "key": credentials(owner / "admin-service-key").decode(),
+        "responseMode": "body",
+    }
+    response = k.call(
+        OCE,
+        "exec",
+        "-i",
+        pod["metadata"]["name"],
+        "-c",
+        "api",
+        "--",
+        "node",
+        "--input-type=module-typescript",
+        "-e",
+        helper,
+        data=encode(payload),
+    )
+    identity = json.loads(response)["data"]["id"]
+    require(re.fullmatch(ID, identity), "Unexpected authenticated Installation ID")
+    return identity
+
+
+def confirmed_id(k, config, state, phase, helper, owner):
+    deployment, image = verify_workloads(k, config, state[phase], phase == "verify")
+    identity = authenticated_id(k, deployment, image, helper, owner)
+    require(identity == state.get("id", identity), "Authenticated Installation changed")
+    return identity
+
+
+def require_current(k, state):
+    app = k.get(ARGO, APP, "oce")
+    require(synced(app, state["accepted"], state["run"]), "Resolve the prior Application or sync first")
+    require(
+        validate_job(k.get(OCE, "job", "oce-bootstrap"), "") == state["bootstrap_uid"],
+        "The original bootstrap Job changed",
+    )
+
+
+def bind(k, config, state, data, helper, owner):
+    require_current(k, state)
+    confirmed_id(k, config, state, "bootstrap", helper, owner)
+    installation = installation_file(k, state["bootstrap"], "")
+    compute = installation["drivers"]["compute"]["configuration"]
+    compute["network"]["gatewayTrustedProxyCidrs"] = envoy_peers(k, config["envoy_image"])
+    values = json.loads(site_values(data, state, "bootstrap"))
+    stage(k, state, data, values, installation, state["id"])
+
+
+def verify_hook(k, result, identity, previous_uid):
+    resources = result["status"]["operationState"]["syncResult"]["resources"]
+    require(
+        any(
+            r.get("kind") == "Job"
+            and r.get("name") == "oce-verify"
+            and r.get("namespace") == OCE
+            and r.get("syncPhase") == "Sync"
+            and r.get("hookPhase") == "Succeeded"
+            for r in resources
+        ),
+        "No successful verification hook in this operation",
+    )
+    uid = validate_job(k.get(OCE, "job", "oce-verify"), identity)
+    require(uid != previous_uid, "Verification reused an old Job")
+    return uid
+
+
+def deploy(k, config, state, data, directory, args, helper):
+    first = args.stage == "bootstrap"
+    repeat = args.stage == "repeat"
+    phase = "bootstrap" if first else "verify"
+    identity = "" if first else state["id"]
+    values = site_values(data, state, phase)
+    template = config["applications"]["occ/application"]
+    revision = state["revision"] if repeat else args.revision
+    if not repeat:
+        site_commit(args.site, template["spec"]["sources"][1]["repoURL"], revision, values)
+    app = application(template, json.loads(values), revision, identity)
+    installation = installation_file(k, state[phase], identity)
+
+    if first:
+        fresh(k)
+        require(
+            check_secret(k, "occ-bootstrap-credentials", ["admin-service-key", "admin-password"])["uid"]
+            == state["credentials_uid"],
+            "Bootstrap credentials were replaced",
+        )
+        k.create(config["applications"]["occ/project"])
+        result = create_and_sync(k, app, directory)
+        state["bootstrap_uid"] = validate_job(k.get(OCE, "job", "oce-bootstrap"), "")
+        k.ready(OCE, "gateway.gateway.networking.k8s.io", "oce-agent-gateways", "Programmed")
+    else:
+        require_current(k, state)
+        confirmed_id(k, config, state, "verify" if repeat else "bootstrap", helper, args.owner)
+        require(
+            installation["drivers"]["compute"]["configuration"]["network"]["gatewayTrustedProxyCidrs"]
+            == envoy_peers(k, config["envoy_image"]),
+            "Ready Envoy peers changed. Review a new immutable file.",
+        )
+        previous = k.get(OCE, "job", "oce-verify", True)
+        previous_uid = previous["metadata"]["uid"] if previous else None
+        require(previous_uid == state.get("verify_uid"), "Unexpected prior verification Job")
+        if previous:
+            write(directory / "previous-verify.json", encode(previous))
+        result = k.sync(app, state["accepted"], directory)
+        state["verify_uid"] = verify_hook(k, result, identity, previous_uid)
+        require(
+            validate_job(k.get(OCE, "job", "oce-bootstrap"), "") == state["bootstrap_uid"],
+            "The original bootstrap Job changed",
+        )
+    state["id"] = confirmed_id(k, config, state, phase, helper, args.owner)
+    state["accepted"] = result
+    state["revision"] = revision
+    state["run"] = directory.name
+
+
+# Repeated Terraform applies cannot start the script. The private record
+# permits only the next phase. A repeat always runs a fresh verification hook.
+TRANSITIONS = {
+    "dependencies": ("new", "dependencies"),
+    "prepare": ("dependencies", "prepared"),
+    "bootstrap": ("prepared", "bootstrapped"),
+    "bind": ("bootstrapped", "bound"),
+    "activate": ("bound", "active"),
+    "repeat": ("active", "active"),
+}
+
+
+def execute(args):
+    run_dir = private(args.run_dir, directory=True)
+    config = json.loads(private(run_dir / "platform.json").read_bytes())
+    data = run_dir / "argo"
+    data.mkdir(mode=0o700, exist_ok=True)
+    private(data, directory=True)
+    with (data / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        pending = data / "pending.json"
+        require(
+            not pending.exists(),
+            "Unresolved attempt in argo/pending.json. Inspect it before any further write.",
+        )
+        path = data / "state.json"
+        digest = sha256(encode(config)).hexdigest()
+        state = (
+            json.loads(private(path).read_bytes()) if path.exists() else {"phase": "new", "config": digest}
+        )
+        before, after = TRANSITIONS[args.stage]
+        require(
+            state["phase"] == before and state["config"] == digest,
+            "Wrong phase or changed platform handoff. Inspect the original private record.",
+        )
+        directory = Path(tempfile.mkdtemp(prefix=args.stage + "-", dir=data))
+        print(f"Keep the private attempt directory {directory}", flush=True)
+
+        def checkpoint(verb, kind, namespace, name):
+            if not pending.exists():
+                write(pending, encode({"stage": args.stage, "attempt": directory.name, "config": digest}))
+            # Record the exact intended effect before the process can time out.
+            # Keep credentials, request bodies and command output out of the log.
+            with (directory / "writes.jsonl").open("a") as stream:
+                print(
+                    json.dumps(
+                        {
+                            "time": time.time(),
+                            "verb": verb,
+                            "kind": kind,
+                            "namespace": namespace,
+                            "name": name,
+                        }
                     ),
-                    "steps": [
-                        "apply-base-manifests",
-                        "seed-missing-aws-secrets" if secrets_enabled else "skip-aws-secret-seeding",
-                        "validate-openshell-kek",
-                        "sync-agent-sandbox",
-                        "sync-openshell-gateway",
-                        "bootstrap-and-bind-oce-verify",
-                        "retire-legacy-helm-and-bootstrap-credentials",
-                    ],
-                }
-                print(json.dumps(plan, indent=2))
-                return 0
+                    file=stream,
+                    flush=True,
+                )
+                os.fsync(stream.fileno())
 
-            receipt_dir = ensure_private_dir(args.receipt_dir)
-            receipt_id_file = receipt_dir / "installation-id"
+        k = Cluster(config, args.policy, directory, checkpoint)
+        if args.stage == "dependencies":
+            dependencies(k, config, state, directory)
+            state["dependencies_run"] = directory.name
+        else:
+            check_dependencies(k, state)
+            private(args.owner, directory=True)
+            if args.stage == "prepare":
+                prepare(k, config, state, data, run_dir, args.owner)
+            else:
+                helper = git(args.oce, "show", CHART + ":docs/snippets/openshell-quickstart/request.mts")
+                require(sha256(helper).hexdigest() == REQUEST_SHA256, "Unexpected OCE request helper")
+                if args.stage == "bind":
+                    bind(k, config, state, data, helper.decode(), args.owner)
+                else:
+                    deploy(k, config, state, data, directory, args, helper.decode())
+        state["phase"] = after
+        write(directory / "completed.json", encode(state))
+        replace_record(path, state)
+        pending.rename(directory / "intent.json")
+        print(f"Completed {args.stage}. Recorded phase {after}.")
 
-            # Step 1: Apply GatewayClass, ESO mappings (when enabled), and dependency Applications.
-            run_cmd("Apply GatewayClass eg", *kube, "apply", "-f", str(manifests["gatewayclass-eg.yaml"]))
-            if secrets_enabled:
-                run_cmd("Apply External Secrets manifests", *kube, "apply", "-f", str(manifests["external-secrets.yaml"]))
-            run_cmd("Apply Argo CD dependencies", *kube, "apply", "-f", str(manifests["argocd-dependencies.yaml"]))
 
-            # Step 2: Idempotently seed missing AWS Secrets Manager containers (never overwrites AWSCURRENT).
-            if secrets_enabled:
-                seed_missing_aws_secrets(args.secrets_region, secrets_map)
-
-            # Step 3: Verify openshell-kek passes OpenShell's canonical 32-byte base64 decoder.
-            wait_for_openshell_kek(kube, args.oce_namespace)
-
-            # Step 4: Sync dependency Applications in required order.
-            argocd_sync_and_wait("agent-sandbox", timeout_seconds=600)
-            argocd_sync_and_wait("openshell-gateway", timeout_seconds=600)
-
-            # Step 5: Idempotent check — if OCE is already bound in verify phase, exit cleanly.
-            app_state = get_oce_application_state(kube, args.argocd_namespace)
-            if app_state and app_state["phase"] == "verify" and app_state["installation_id"]:
-                recorded = receipt_id_file.read_text(encoding="utf-8").strip() if receipt_id_file.exists() else ""
-                if recorded and recorded != app_state["installation_id"]:
-                    raise ValueError(
-                        "Recorded installation-id receipt does not match Application/oce installationId."
-                    )
-                if not recorded:
-                    write_private_file(receipt_id_file, app_state["installation_id"] + "\n")
-                print(json.dumps({
-                    "status": "already-verified",
-                    "installationId": app_state["installation_id"],
-                }))
-                return 0
-
-            # Step 6: Run Day-1 bootstrap sync (phase: bootstrap, worker.replicaCount: 0).
-            ensure_bootstrap_credentials_secret(kube, args.oce_namespace, receipt_dir)
-            run_cmd("Apply OCE Argo CD Application", *kube, "apply", "-f", str(manifests["argocd-oce.yaml"]))
-            argocd_sync_and_wait("oce", timeout_seconds=900)
-
-            run_cmd(
-                "Wait for oce-bootstrap Job completion",
-                *kube, "-n", args.oce_namespace, "wait",
-                "--for=condition=complete", "job/oce-bootstrap", "--timeout=600s",
-                timeout=630,
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--run-dir", required=True, type=Path, help="Private OCE session containing platform.json"
+    )
+    parser.add_argument(
+        "--policy", required=True, type=Path, help="Approved absolute kuberc plugin policy path"
+    )
+    stages = parser.add_subparsers(dest="stage", required=True)
+    for name in TRANSITIONS:
+        stage_parser = stages.add_parser(name)
+        if name != "dependencies":
+            stage_parser.add_argument(
+                "--owner", required=True, type=Path, help="Private administrator input directory"
             )
-            run_cmd(
-                "Wait for oce-api rollout",
-                *kube, "-n", args.oce_namespace, "rollout", "status", "deploy/oce-api", "--timeout=300s",
-                timeout=330,
+        if name not in ("dependencies", "prepare"):
+            stage_parser.add_argument(
+                "--oce", required=True, type=Path, help="OCE checkout containing the pinned chart commit"
             )
-            run_cmd(
-                "Wait for Envoy Gateway readiness",
-                *kube, "-n", args.oce_namespace, "wait",
-                "--for=condition=Programmed", "gateway",
-                "-l", "app.kubernetes.io/instance=oce", "--timeout=300s",
-                timeout=330,
+        if name in ("bootstrap", "activate"):
+            stage_parser.add_argument(
+                "--site", required=True, type=Path, help="Reviewed private deployment checkout"
             )
-
-            installation_id = resolve_installation_id(kube, args.oce_namespace)
-            write_private_file(receipt_id_file, installation_id + "\n")
-
-            envoy_cidrs = collect_envoy_peer_cidrs(kube)
-            patch_ops = [
-                {
-                    "op": "replace",
-                    "path": "/spec/sources/0/helm/valuesObject/installation/argoCD/phase",
-                    "value": "verify",
-                },
-                {
-                    "op": "replace",
-                    "path": "/spec/sources/0/helm/valuesObject/installation/argoCD/installationId",
-                    "value": installation_id,
-                },
-                {
-                    "op": "replace",
-                    "path": "/spec/sources/0/helm/valuesObject/worker/replicaCount",
-                    "value": 1,
-                },
-            ]
-            if envoy_cidrs:
-                patch_ops.append({
-                    "op": "add",
-                    "path": "/spec/sources/0/helm/valuesObject/gatewayRouting/private",
-                    "value": {"remoteNodeCidrs": envoy_cidrs},
-                })
-            run_cmd(
-                "Bind Application/oce to verify phase and activate worker",
-                *kube, "-n", args.argocd_namespace, "patch", "application", "oce",
-                "--type=json", "-p", json.dumps(patch_ops),
-            )
-
-            # Step 7: Run first verify sync and retire bootstrap-only artifacts.
-            argocd_sync_and_wait("oce", timeout_seconds=900)
-            retire_legacy_helm_releases(kube, args.oce_namespace, receipt_dir)
-            run_cmd(
-                "Delete occ-bootstrap-credentials Secret",
-                *kube, "-n", args.oce_namespace, "delete", "secret", "occ-bootstrap-credentials",
-                "--ignore-not-found=true",
-            )
-
-            print(json.dumps({
-                "status": "bootstrapped-and-verified",
-                "installationId": installation_id,
-                "envoyPeerCidrs": envoy_cidrs,
-            }))
-            return 0
-    except ValueError as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 1
+            stage_parser.add_argument("--revision", required=True, help="Published site commit")
+    try:
+        execute(parser.parse_args())
+    except Stop as error:
+        parser.exit(1, f"Stopped. {error}\n")
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+        parser.exit(
+            1, "Stopped. Check private inputs, ownership and response shapes. Preserve any pending attempt.\n"
+        )
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

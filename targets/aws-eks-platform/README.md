@@ -1,59 +1,149 @@
-# Layer-2 AWS EKS Platform Bootstrap (Argo CD GitOps)
+# Install OCE on a fresh EKS cluster with Argo CD
 
-Use this separate Layer-2 Terraform root after applying [targets/aws-eks](../aws-eks/) (Layer 1) and generating a verified private kubeconfig with `../aws-eks/scripts/prepare-kubeconfig`.
+Use this evaluation example after [creating the EKS foundation](../aws-eks/README.md).
+Terraform manages the platform controllers. One operator starts three
+manual Argo CD Applications in order, binds the Installation to its
+authenticated ID and starts the worker. Reapplying Terraform cannot repeat
+bootstrap. The example uses single Redis, private routing and no channels.
 
-Keeping Kubernetes and Helm providers in this dedicated root avoids pre-cluster plan failures and destroy deadlocks in Layer 1, while handing sole Day-2 reconciliation ownership to Argo CD.
+**Start with a dedicated cluster and an empty application database.** Keep
+the chart and images fixed. Verification refuses pending migrations. For
+coordinated upgrades, choose the OCC CLI installation from the start. Do not
+adopt an occupied release, namespace or shared CRD. This path has local plan
+and chart checks. Its live Terraform rollout, recovery and EKS enforcement
+remain unverified.
 
-## What this root provisions
+| Owner | Resources |
+| --- | --- |
+| [EKS foundation](../aws-eks/) | Network, nodes, CSI, optional [database and secret records](../aws-eks/docs/managed-services.md) |
+| This Terraform root | StorageClass, namespaces, cert-manager 1.18.4, Envoy Gateway 1.6.7, optional External Secrets Operator (ESO) 2.15.0 and Argo CD 3.6.4 (chart 10.20.4) |
+| Operator | Network policies, GatewayClass, optional namespaced ESO mappings, Argo projects and Applications, private inputs and receipts |
+| Argo CD | Agent Sandbox 0.5.2, OpenShell 0.1.11 and the [pinned OCE chart](https://github.com/openclaw/openclaw-enterprise/tree/d8a68b6edd22374a5f6abde7ab4d8265d7b577bf/deploy/helm/openclaw-enterprise) |
 
-1. **Cluster storage and namespaces (`main.tf`)**
-   - Default `encrypted-gp3` `StorageClass` (`ebs.csi.aws.com`, `gp3`, encrypted, `WaitForFirstConsumer`, `Retain`).
-   - Platform namespaces: `argocd`, `cert-manager`, `envoy-gateway-system`, `external-secrets`, `agent-sandbox-system` (labeled `pod-security.kubernetes.io/enforce=restricted`), and `oce-system`.
-2. **Core platform controllers via Helm (`addons.tf`)** — all pinned to the `control` node pool (`oce-role=control`):
-   - `cert-manager` (`v1.18.4`, CRDs enabled)
-   - `envoy-gateway` (`v1.6.7`, OCI chart `oci://docker.io/envoyproxy/gateway-helm`)
-   - `external-secrets` (`2.15.0`, when `secrets.enabled = true`, wired to the Layer-1 IRSA role ARN)
-   - `argo-cd` (chart `10.20.4` / Argo CD `v3.6.4`, HA mode enabled by default)
-3. **Rendered CRD-dependent GitOps manifests (`gitops.tf`)** — rendered deterministically with zero secret bytes:
-   - `gatewayclass-eg.yaml`: `GatewayClass/eg`
-   - `external-secrets.yaml`: `ClusterSecretStore/aws-secretsmanager` and `ExternalSecret` mappings for `openshell-kek`, `occ-database`, `occ-auth`, `occ-private-gateway-key`, and `occ-installation-startup`
-   - `argocd-dependencies.yaml`: `AppProject/oce`, `Application/agent-sandbox`, and `Application/openshell-gateway` (`ServerSideApply=true`, `FailOnSharedResource=true`)
-   - `argocd-oce.yaml`: `AppProject/oce-control-plane` and `Application/oce` pinned to `installation.argoCD` (`phase: bootstrap -> verify`), immutable `@sha256:` controller and Envoy images, `ServerSideApply=true`, and `FailOnSharedResource=true`
-4. **Idempotent Day-1 OCE bootstrap (`bootstrap.tf` + `scripts/bootstrap-oce`)**
-   - **`install_oce = true` (default):** runs `scripts/bootstrap-oce` during `terraform apply`. It verifies the kubeconfig against the Layer-1 EKS identity, applies the rendered manifests, idempotently seeds missing AWS Secrets Manager values without overwriting existing `AWSCURRENT` versions, validates `openshell-kek` against OpenShell's canonical 32-byte base64 decoder, syncs `agent-sandbox` then `openshell-gateway`, runs the Day-1 `oce` bootstrap sync (`phase: bootstrap`, `worker.replicaCount: 0`), records the authenticated `installationId` to a `0600` file under `receipt_dir`, binds `Application/oce` to `phase: verify` with `worker.replicaCount: 1` and live Envoy peer CIDRs, retires any legacy `sh.helm.release.v1.oce.*` Helm Secrets, and deletes `occ-bootstrap-credentials` after verification succeeds.
-   - **`install_oce = false` (manual handoff):** omits the bootstrap provisioner and prints the exact manual command in `terraform output oce_bootstrap_handoff`.
-   - **Zero secrets in Terraform state:** Terraform never generates passwords or reads secret values. Re-running `terraform apply` after `Application/oce` is bound in `verify` phase is a clean no-op.
+## 1. Prepare the controller namespaces
 
-## Usage
+Complete the foundation guide through **Select the applied cluster**. Keep
+its Bash session, private run directory and direct API access. Skip the
+foundation's manual StorageClass creation and subsequent Helm installation.
+Use a separate protected Terraform backend and key for this platform root.
+
+Use an approved EKS operator identity. The Kubernetes and Helm providers
+connect to the foundation endpoint and CA and run `aws eks get-token`
+directly. They require authorization for this credential path independently
+of kubectl policy. Use a clean provider environment without ambient
+`KUBE_*` overrides, proxies that alter the destination or competing credentials.
+This example needs direct access to the endpoint. It does not use a local
+tunnel. Keep secrets and the private run directory outside both repositories.
+
+Install AWS CLI v2, Terraform 1.12.2, Python 3.10+, jq, Git and the tools
+from the [OCE EKS guide](https://github.com/openclaw/openclaw-enterprise/blob/fbfd678c5923c91607d09c155a8ceaae7a954f29/docs/guides/deploy/eks-openshell-setup.md).
+Use a trusted PATH and the
+[approved kuberc policy and stock Linux amd64 client](https://github.com/openclaw/openclaw-enterprise/blob/fbfd678c5923c91607d09c155a8ceaae7a954f29/docs/guides/deploy/prerequisite-diagnosis.md#keep-the-credential-plugin-policy-in-force).
+Set `POLICY_FILE` to the absolute policy-only JSON allowlist. Preserve any
+credential restrictions. If a required read or provider is prohibited, stop.
+
+Use a private deployment repository with a protected branch. Restrict Git,
+Argo CD and Kubernetes writes and syncs to trusted platform operators. These
+Applications can create cluster RBAC. Use one operator and no other Application
+manager. Verify the cluster identity and inspect namespaces, default storage,
+controllers and CRD ownership before writing. The chart pins assume the stock
+foundation labels and `cluster.local`.
 
 ```bash
 set -euo pipefail
+set +x
 umask 077
-cd "$(git rev-parse --show-toplevel)/targets/aws-eks-platform"
-cp examples/terraform.tfvars.example terraform.tfvars
-# Populate cluster, placement, secrets, database from Layer-1 outputs,
-# plus pinned gitops revisions/digests, kubeconfig_path, kube_context, and receipt_dir.
-
-terraform init -lockfile=readonly
-terraform validate
-terraform plan -out=platform.tfplan
-terraform apply platform.tfplan
+platform="$TF_TARGET_DIR/../aws-eks-platform"
+export KUBERC="${POLICY_FILE:?}" KUBECONFIG="$KUBECONFIG_FILE"
+k=(kubectl --kubeconfig "$KUBECONFIG" --context "$CONTEXT")
+aws sts get-caller-identity
+"${k[@]}" get namespace,storageclass,crd
+cd "$platform"
+terraform -chdir="$TF_TARGET_DIR" output -json oce_cluster > "$RUN_DIR/cluster.json"
+terraform -chdir="$TF_TARGET_DIR" output -json oce_secrets > "$RUN_DIR/secrets-meta.json"
+jq -n --slurpfile cluster "$RUN_DIR/cluster.json" --slurpfile secrets "$RUN_DIR/secrets-meta.json" \
+  '{cluster:$cluster[0],secrets:$secrets[0]}' > foundation.auto.tfvars.json
+cp -n examples/terraform.tfvars.example terraform.tfvars
 ```
 
-To preview the Day-1 bootstrap plan without modifying AWS Secrets Manager or the cluster:
+Edit `terraform.tfvars`. Use the private HTTPS repository URL without
+credentials and approved controller and Envoy image digests. Prepare the
+matching runtime digest separately. Ensure pull access on both pools and
+Git HTTPS access for the repository server. The [Application templates](applications/)
+come from [this OCE revision](https://github.com/openclaw/openclaw-enterprise/tree/d8a68b6edd22374a5f6abde7ab4d8265d7b577bf/deploy/examples/argocd)
+under its [license](applications/LICENSE). Review their pins and permissions.
+The supplied dependencies use upstream registries. If mirroring, review and
+test the changed templates, image digests, registry access and controller
+policies together before installation.
 
 ```bash
-KUBECTL_KUBERC=false ./scripts/bootstrap-oce --dry-run \
-  --cluster-arn "$CLUSTER_ARN" \
-  --cluster-endpoint "$CLUSTER_ENDPOINT" \
-  --cluster-ca "$CLUSTER_CA" \
-  --kubeconfig "$KUBECONFIG_FILE" \
-  --context "$CONTEXT" \
-  --receipt-dir "$RECEIPT_DIR" \
-  --manifest-dir ./rendered
+terraform init -lockfile=readonly
+terraform validate
+terraform plan -out=namespaces.tfplan
+# Check the destination, storage and namespace creations. No controllers yet.
+terraform apply namespaces.tfplan
 ```
 
-## Validation and tests
+## 2. Install the policies and controllers
+
+From `$TF_TARGET_DIR`, follow the [system and platform policy guide](../aws-eks/docs/system-network-policies.md)
+through strict enforcement. Include all reviewed Git destinations. If using
+ESO, verify private regional STS and Secrets Manager connectivity. Check
+service-to-Pod port translation, actual admission and allowed and denied
+connections. The renderer needs a separately authorized command-local
+kubectl preference exception. Preserve the approved policy for other reads.
+
+Return to `$platform` and set `install_controllers = true` in `terraform.tfvars`.
+Keep it true on later plans. Setting it back removes releases. Review the CRDs
+and confirm no competing controllers own them.
+
+```bash
+cd "$platform"
+terraform plan -out=controllers.tfplan
+terraform apply controllers.tfplan
+terraform output -json bootstrap > "$RUN_DIR/platform.json"
+go_oce=("$platform/scripts/bootstrap-oce" --run-dir "$RUN_DIR" --policy "$POLICY_FILE")
+```
+
+Configure read-only access to your private deployment repository in Argo CD
+using a separate credential owner. Keep credentials out of Terraform, Git and
+Application values. Verify the Argo release, stock policies and Git access.
+Enable no automatic sync or pruning.
+
+## 3. Sync the dependencies
+
+If using ESO, populate the five [secret records](../aws-eks/docs/managed-services.md#provision-secret-records)
+outside Terraform. Protect `oce-system` and `external-secrets` against
+untrusted Pod, ServiceAccount, token and store writes. The scoped controller
+can read all five records. The operator creates a namespaced SecretStore.
+Mappings use `CreatedOnce` and retain targets. Coordinate rotation separately.
+
+Otherwise create only `openshell-kek` now through your protected workflow.
+Its `key-encryption-key` field must contain the single-line standard base64
+text of 32 random bytes, with padding and no newline. Retain it with the
+Gateway database. Never regenerate it to resolve an interrupted sync.
+
+```bash
+"${go_oce[@]}" dependencies
+```
+
+The helper checks namespace identities, creates GatewayClass `eg`, and
+waits for acceptance. It compares each Application before requesting a
+full sync through the Kubernetes Application API. This uses Kubernetes
+permissions on the verified cluster. No second Argo CLI destination is
+involved. It checks Sandbox discovery, webhook CA and ready endpoints
+before creating OpenShell, leaving chart preflight enabled.
+
+Check the Gateway volume, certificates and conversion webhook. Complete
+[OCE bootstrap and activation](docs/activate.md) in the same session.
+On interruption, stop and use [recovery and removal](docs/recovery.md).
+
+## Local checks
+
+From this directory, use the pinned OCE checkout, Helm, jq and yq v4 for
+the last check. CI downloads the four controller charts and renders the
+actual planned values. Omit `--controllers` to check just the OCE chart
+offline after provider initialization. No cluster is needed.
 
 ```bash
 terraform fmt -check -recursive
@@ -61,4 +151,5 @@ terraform init -backend=false -input=false -lockfile=readonly
 terraform validate
 terraform test
 python3 -B -m unittest discover -s tests -v
+python3 -B tests/check_chart.py "$OCE_CHECKOUT" --controllers
 ```

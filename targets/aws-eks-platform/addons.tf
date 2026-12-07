@@ -46,11 +46,12 @@ resource "helm_release" "external_secrets" {
   # Limit access to this installation. Only trusted operators may request
   # secrets or schedule Pods in the controller and application namespaces.
   values = [yamlencode({
-    installCRDs       = true
-    scopedNamespace   = kubernetes_namespace_v1.platform["oce-system"].metadata[0].name
-    scopedRBAC        = true
-    processPushSecret = false
-    nodeSelector      = local.control
+    installCRDs              = true
+    scopedNamespace          = kubernetes_namespace_v1.platform["oce-system"].metadata[0].name
+    scopedRBAC               = true
+    processPushSecret        = false
+    processClusterPushSecret = false
+    nodeSelector             = local.control
     serviceAccount = {
       name = "external-secrets"
       annotations = {

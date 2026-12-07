@@ -51,3 +51,18 @@ jobs:
       - name: Test cluster handoff and system policies
         if: matrix.target == 'aws-eks' || matrix.target == 'aws-eks-platform' || matrix.target == 'gcp-gke'
         run: python3 -B -m unittest discover -s tests -v
+      - name: Check out the pinned OCE chart and quickstart inputs
+        if: matrix.target == 'aws-eks-platform'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: openclaw/openclaw-enterprise
+          ref: d8a68b6edd22374a5f6abde7ab4d8265d7b577bf
+          path: oce-reference
+          persist-credentials: false
+          sparse-checkout: |
+            deploy/examples/argocd
+            deploy/helm/openclaw-enterprise
+            docs/snippets/openshell-quickstart
+      - name: Render the platform releases and both OCE phases from the Terraform handoff
+        if: matrix.target == 'aws-eks-platform'
+        run: python3 -B tests/check_chart.py "$GITHUB_WORKSPACE/oce-reference" --controllers
