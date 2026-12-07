@@ -58,8 +58,9 @@ kubectl preferences. Otherwise render through your approved workflow.
 
 From the AWS EKS target directory, use one of the following methods to collect the
 API address inventory. Keep the same verified kubeconfig and context throughout.
-Use the inventory command when the matching OCE checkout supports
-`--inventory-eks`. Set `OCE_CHECKOUT` to that checkout's absolute path.
+Use the inventory command when the matching OCE checkout supports both
+`--inventory-eks` and `--require-kuberc`. Otherwise use [manual discovery](#manual-discovery).
+Set `OCE_CHECKOUT` to that checkout's absolute path.
 
 ```bash
 KUBERC="${POLICY_FILE:?}" TMPDIR="$RUN_DIR" \
@@ -68,7 +69,11 @@ KUBERC="${POLICY_FILE:?}" TMPDIR="$RUN_DIR" \
   > "$RUN_DIR/eks-addresses.json"
 ```
 
-For a release that predates policy-aware inventory, bind the older procedure to the
+After collecting the inventory, skip to [render the policies](#render-the-policies).
+
+### Manual discovery
+
+For a release missing either flag, bind the older procedure to the
 verified target in the same shell.
 
 ```bash
@@ -89,6 +94,8 @@ Then create the inventory for the renderer.
 jq -n --arg context "$CONTEXT" --arg arn "$EKS_CLUSTER_ARN" --argjson api "$API_CIDRS" \
   '{context: $context, eks: {clusterArn: $arn}, apiCidrs: $api}' > "$RUN_DIR/eks-addresses.json"
 ```
+
+### Render the policies
 
 The renderer verifies the inventory and kubeconfig against applied Terraform
 state. It reads the live DNS Service address and uses the Terraform output for

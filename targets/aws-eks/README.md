@@ -225,16 +225,19 @@ The command writes the kubeconfig directly to the protected OCE input directory
 after the checks pass. If a check fails, correct the reported condition and
 repeat the check before changing directories.
 
-For the OCE inventory refresh, keep `KUBECTL_KUBERC` unset or `true` and set
-`POLICY_FILE` to the credential owner's approved absolute plugin policy path.
-Continue in the same shell with the [Terraform handoff in the OCE guide](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/guides/deploy/production-installation-preparation.md#use-a-terraform-managed-eks-cluster).
-After both node pools are Ready, follow the linked address refresh procedure.
-Review API egress and webhook ingress separately. Keep the fresh `inventory`
-value in this Bash session.
-
 Save your [site settings](../../README.md#configure-oce-placement) in
-`$OCC_INPUT_DIRECTORY/site.json`. Omit `controlPlane.clusterCidrs` to use
-the reviewed API addresses. Create the profile input from the OCE checkout.
+`$OCC_INPUT_DIRECTORY/site.json`. Choose the refresh procedure for the
+matching OCE checkout. In both cases use the newly checked kubeconfig,
+review API egress and webhook ingress separately, and refresh any affected
+policies before continuing.
+
+### Releases with both `--inventory-eks` and `--require-kuberc`
+
+Keep `KUBECTL_KUBERC` unset or `true` and set `POLICY_FILE` to the credential
+owner's approved absolute plugin policy path. Continue in the same shell
+with the [Terraform handoff and address refresh](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/guides/deploy/production-installation-preparation.md#use-a-terraform-managed-eks-cluster).
+Keep the fresh `inventory` value in this Bash session. Omit
+`controlPlane.clusterCidrs` from the site file to use the reviewed addresses.
 
 ```bash
 "${TF_TARGET_DIR:?}/../../scripts/prepare-profile" --target-dir "$TF_TARGET_DIR" \
@@ -252,9 +255,24 @@ apply policies.
 
 The helper validates the timestamp format but cannot prove the addresses are
 current. Repeat discovery after a cluster change, including recreation under
-the same name. If your
-release lacks `--inventory-eks`, set `controlPlane.clusterCidrs` yourself and
-omit `--eks-inventory`.
+the same name.
+
+### Releases missing either inventory or policy flag
+
+Return to `$TF_TARGET_DIR` and repeat [manual discovery](docs/system-network-policies.md#manual-discovery)
+against the new `KUBECONFIG_FILE`. Review both `API_CIDRS` and `webhook_cidrs`.
+Set `controlPlane.clusterCidrs` in the site file to the reviewed `API_CIDRS`
+array. The manual inventory lacks the timestamp required by `--eks-inventory`,
+so omit that argument.
+
+```bash
+cd "$OCE_CHECKOUT"
+"${TF_TARGET_DIR:?}/../../scripts/prepare-profile" --target-dir "$TF_TARGET_DIR" \
+  --input "${OCC_INPUT_DIRECTORY:?}/site.json" \
+  --output "$OCC_INPUT_DIRECTORY/profile-input.json"
+```
+
+### Install from the prepared profile
 
 Use the installation procedure for your selected OCE release to prepare the
 namespace and Secrets, check prerequisites, and run `occ installation install`.
