@@ -19,3 +19,6 @@ strict_network_policy = false
 # agent_seccomp_profile_json in seccomp.auto.tfvars.json. Enabling or removing
 # it replaces the Agent group. Omit agent_seccomp_profile_path to use the
 # content-addressed default.
+
+# To provision the optional paid database and secret services, see
+# docs/managed-services.md and the separate managed and proxy examples.

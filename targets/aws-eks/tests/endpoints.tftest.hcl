@@ -21,6 +21,10 @@ mock_provider "aws" {
     defaults = { partition = "aws" }
   }
 
+  mock_data "aws_caller_identity" {
+    defaults = { account_id = "123456789012" }
+  }
+
   mock_data "aws_eks_addon_version" {
     defaults = { version = "v1.67.2-eksbuild.1" }
   }
@@ -63,6 +67,7 @@ variables {
 }
 
 run "private_system_service_endpoints" {
+  variables { enable_external_secrets = true }
   command = plan
 
   # Only callers with the EKS group can establish new connections to the interface.
@@ -79,7 +84,7 @@ run "private_system_service_endpoints" {
   }
 
   assert {
-    condition = alltrue([
+    condition = toset(keys(aws_vpc_endpoint.service)) == toset(["ec2", "sts", "secretsmanager"]) && alltrue([
       for name, endpoint in aws_vpc_endpoint.service :
       endpoint.service_name == "com.amazonaws.us-east-2.${name}" &&
       endpoint.private_dns_enabled && endpoint.vpc_endpoint_type == "Interface" &&
@@ -88,7 +93,7 @@ run "private_system_service_endpoints" {
       toset([for config in endpoint.subnet_configuration : config.subnet_id]) ==
       toset([for subnet in aws_subnet.endpoints : subnet.id])
     ])
-    error_message = "Private DNS must resolve both services to an interface in each dedicated endpoint subnet."
+    error_message = "Private DNS must resolve EC2, STS, and Secrets Manager to an interface in each dedicated endpoint subnet."
   }
 
   # The output follows the configured addresses and identifies the exact cluster.
@@ -99,7 +104,8 @@ run "private_system_service_endpoints" {
       output.system_network.ca_data == output.oce_cluster.certificate_authority_data &&
       toset(output.system_network.resolver_ipv4) == toset(["10.42.0.2", "169.254.169.253"]) &&
       toset(output.system_network.ec2_endpoint_ipv4) == toset(["10.42.255.229", "10.42.255.245"]) &&
-      toset(output.system_network.sts_endpoint_ipv4) == toset(["10.42.255.230", "10.42.255.246"])
+      toset(output.system_network.sts_endpoint_ipv4) == toset(["10.42.255.230", "10.42.255.246"]) &&
+      toset(output.system_network.secretsmanager_endpoint_ipv4) == toset(["10.42.255.231", "10.42.255.247"])
     )
     error_message = "The renderer must get one independent address per service per zone and the cluster and resolver from applied state."
   }
