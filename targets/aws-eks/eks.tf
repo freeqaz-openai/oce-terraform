@@ -2,6 +2,51 @@ locals {
   aws_policy = "arn:${data.aws_partition.current.partition}:iam::aws:policy"
   node_types = toset(flatten([for pool in var.node_pools : pool.instance_types]))
 
+  agent_seccomp_mime_boundary = "===OCE_AGENT_SECCOMP_MIME_BOUNDARY==="
+
+  agent_seccomp_profile_path = var.agent_seccomp_profile_json == null ? null : coalesce(
+    var.agent_seccomp_profile_path,
+    "openclaw/codex-${sha256(var.agent_seccomp_profile_json)}.json",
+  )
+
+  # EKS managed node groups using the managed AL2023 AMI (no custom image_id)
+  # merge a multipart/mixed launch template user_data archive with EKS's own
+  # application/node.eks.aws NodeConfig part. cloud-init writes the seccomp
+  # profile before nodeadm-run.service starts kubelet.
+  agent_seccomp_cloud_config = var.agent_seccomp_profile_json == null ? null : join("\n", [
+    "#cloud-config",
+    yamlencode({
+      write_files = [
+        {
+          path        = "/var/lib/kubelet/seccomp/${local.agent_seccomp_profile_path}"
+          owner       = "root:root"
+          permissions = "0644"
+          encoding    = "gz+b64"
+          content     = base64gzip(var.agent_seccomp_profile_json)
+        },
+      ]
+    }),
+  ])
+
+  agent_seccomp_user_data = var.agent_seccomp_profile_json == null ? null : base64encode(join("\n", [
+    "MIME-Version: 1.0",
+    "Content-Type: multipart/mixed; boundary=\"${local.agent_seccomp_mime_boundary}\"",
+    "",
+    "--${local.agent_seccomp_mime_boundary}",
+    "Content-Type: text/cloud-config; charset=\"us-ascii\"",
+    "",
+    chomp(local.agent_seccomp_cloud_config),
+    "--${local.agent_seccomp_mime_boundary}--",
+    "",
+  ]))
+
+  # EKS requires a replacement group to change launch template IDs. Keep
+  # both pools on the original template until the operator opts in.
+  pool_template = {
+    control = "node"
+    agents  = var.agent_seccomp_profile_json == null ? "node" : "agents"
+  }
+
   # Terraform has no IPv4 overlap predicate. Compare the inclusive IP ranges.
   vpc_range = [
     for host in [0, -1] : sum([
@@ -178,8 +223,16 @@ resource "aws_iam_role_policy_attachment" "node" {
   policy_arn = "${local.aws_policy}/${each.value}"
 }
 
+moved {
+  from = aws_launch_template.node
+  to   = aws_launch_template.node["node"]
+}
+
 resource "aws_launch_template" "node" {
-  name = "${var.cluster_name}-eks-node"
+  for_each = toset(values(local.pool_template))
+
+  name      = "${var.cluster_name}-eks-${each.key}"
+  user_data = each.key == "agents" ? local.agent_seccomp_user_data : null
 
   metadata_options {
     http_endpoint               = "enabled"
@@ -213,8 +266,8 @@ resource "aws_eks_node_group" "this" {
   labels          = { "oce-role" = each.key }
 
   launch_template {
-    id      = aws_launch_template.node.id
-    version = tostring(aws_launch_template.node.latest_version)
+    id      = aws_launch_template.node[local.pool_template[each.key]].id
+    version = tostring(aws_launch_template.node[local.pool_template[each.key]].latest_version)
   }
 
   scaling_config {

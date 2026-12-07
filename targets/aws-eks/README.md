@@ -39,6 +39,39 @@ a maintenance window. Existing connections through the retired gateway can
 break, and external allowlists may need the surviving gateway's address.
 [AWS NAT gateway availability](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-basics.html).
 
+### Optional Codex seccomp profile
+
+If your node runtime blocks the Codex sandbox, follow the
+[OCE Codex sandbox guide](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/guides/deploy/codex-sandbox.md)
+to capture the baseline and generate and review the profile. Keep its provenance.
+Use this option only for nodes matching that baseline. The JSON goes into
+Terraform state and EC2 user data. Keep credentials out of it.
+
+From the EKS target directory, put the reviewed profile in a private, ignored
+variables file **before planning**. Preserve the final newline.
+
+```bash
+umask 077
+jq -n --rawfile profile /secure/codex-bwrap.json \
+  '{agent_seccomp_profile_json: $profile}' > seccomp.auto.tfvars.json
+```
+
+Without a profile both pools keep the existing launch template. **Enabling or
+removing a profile replaces the Agent node group.** Plan downtime, stop Agent
+work and protect persistent data before changing it. Changing the profile while
+enabled rolls the Agent nodes. Keep workloads paused until you verify the
+replacement nodes and update the Installation. The control pool keeps its
+original template.
+
+On the managed AL2023 image, EKS merges the Agent cloud-init part with node
+bootstrap data. It requests a root-owned file with mode `0644` under
+`/var/lib/kubelet/seccomp`. The default relative path is
+`openclaw/codex-<sha256>.json`. Set `agent_seccomp_profile_path` for a versioned
+path ending in the same digest and `.json`. Terraform checks the path, size and
+basic profile shape. Review the actual syscall rules yourself.
+
+### Plan and apply
+
 From this repository checkout, enter the AWS EKS target and create a private variables file.
 
 ```bash
@@ -139,11 +172,26 @@ that transition. Verify real DNS, allowed and denied traffic, and webhook
 admission after the strict-mode rollout.
 
 Provision and mount a disposable claim, and keep node capacity in its availability
-zone. Install the reviewed runtime seccomp profile on every eligible Agent node,
-including replacements. Prepare private TLS-verified PostgreSQL with separate app
-and migrator roles, supported images and registry access, the Gateway and
-certificate controllers, and the selected OCE profile. Keep application and model
-credentials in the protected OCE inputs.
+zone. If using a localhost seccomp profile, verify the installed bytes and run
+the disposable sandbox probe from the Codex guide on every eligible Agent
+node, including replacements. The pool label alone admits new nodes immediately.
+For Compute placement, add a second selector to the site's `runtime.nodeSelector`,
+for example `example.com.node-restriction.kubernetes.io/codex-profile: reviewed-v1`.
+Use a unique value for each reviewed profile and runtime combination. Enforce
+NodeRestriction and restrict label writes to the verifier. Apply the label to
+individual nodes only after verification, never through pool labels. Revoke it
+before changing a verified node. For OpenShell, enforce the same eligibility
+through its placement or cluster admission controls because it does not inherit
+the Compute selector. Keep Agents stopped if you cannot enforce eligibility.
+
+If Terraform supplies the profile, compare `terraform output -json agent_seccomp_profile`
+with the approved digest and file on each node. Set `runtime.codexSeccompProfile`
+to `localhost_profile` in the Installation only after verification.
+
+Prepare private TLS-verified PostgreSQL with separate app and migrator roles,
+supported images and registry access, the Gateway and certificate controllers,
+and the selected OCE profile. Keep application and model credentials in the
+protected OCE inputs.
 [OCE installation preparation](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/guides/deploy/production-installation-preparation.md) ·
 [OCE compute requirements](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/reference/drivers/kubernetes-compute.md#requirements).
 
@@ -159,16 +207,16 @@ cordoned nodes and nodes with `NoSchedule` or `NoExecute` taints.
 cannot guarantee that a Pod will start or a volume will bind.
 
 The check requires the credential owner's permission to use kubectl without
-preferences. For an authorized session, run `export KUBECTL_KUBERC=false` in
-the same operator shell before the foundation check. If your policy requires
-kubectl preferences, use your approved infrastructure workflow. Complete the
+preferences. The command below scopes that exception to the helper process.
+Use it only after approval. If your policy requires kubectl preferences for
+all reads, use your approved infrastructure workflow. Complete the
 traffic, admission, and volume checks before installing OCE. When using a tunnel,
 pass the same `--tunnel-port PORT` to the foundation check.
 
 ```bash
 OCC_INPUT_DIRECTORY=$(mktemp -d "$RUN_DIR/occ.XXXXXXXX")
 KUBECONFIG_FILE="$OCC_INPUT_DIRECTORY/kubeconfig"
-CONTEXT=$(./scripts/prepare-kubeconfig --check "$KUBECONFIG_FILE")
+CONTEXT=$(env -u KUBERC KUBECTL_KUBERC=false ./scripts/prepare-kubeconfig --check "$KUBECONFIG_FILE")
 export OCC_INPUT_DIRECTORY KUBECONFIG_FILE CONTEXT
 cd "$OCE_CHECKOUT"
 ```
@@ -177,14 +225,19 @@ The command writes the kubeconfig directly to the protected OCE input directory
 after the checks pass. If a check fails, correct the reported condition and
 repeat the check before changing directories.
 
-Continue in the same shell with the [Terraform handoff in the OCE guide](https://github.com/openclaw/openclaw-enterprise/blob/52457c4472bf1a798df6c5fd3f2ef0b01df58f31/docs/guides/deploy/production-installation-preparation.md#use-a-terraform-managed-eks-cluster).
-After both node pools are Ready, follow the linked address refresh procedure.
-Review API egress and webhook ingress separately. Keep the fresh `inventory`
-value in this Bash session.
-
 Save your [site settings](../../README.md#configure-oce-placement) in
-`$OCC_INPUT_DIRECTORY/site.json`. Omit `controlPlane.clusterCidrs` to use
-the reviewed API addresses. Create the profile input from the OCE checkout.
+`$OCC_INPUT_DIRECTORY/site.json`. Choose the refresh procedure for the
+matching OCE checkout. In both cases use the newly checked kubeconfig,
+review API egress and webhook ingress separately, and refresh any affected
+policies before continuing.
+
+### Releases with both `--inventory-eks` and `--require-kuberc`
+
+Keep `KUBECTL_KUBERC` unset or `true` and set `POLICY_FILE` to the credential
+owner's approved absolute plugin policy path. Continue in the same shell
+with the [Terraform handoff and address refresh](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/guides/deploy/production-installation-preparation.md#use-a-terraform-managed-eks-cluster).
+Keep the fresh `inventory` value in this Bash session. Omit
+`controlPlane.clusterCidrs` from the site file to use the reviewed addresses.
 
 ```bash
 "${TF_TARGET_DIR:?}/../../scripts/prepare-profile" --target-dir "$TF_TARGET_DIR" \
@@ -202,9 +255,24 @@ apply policies.
 
 The helper validates the timestamp format but cannot prove the addresses are
 current. Repeat discovery after a cluster change, including recreation under
-the same name. If your
-release lacks `--inventory-eks`, set `controlPlane.clusterCidrs` yourself and
-omit `--eks-inventory`.
+the same name.
+
+### Releases missing either inventory or policy flag
+
+Return to `$TF_TARGET_DIR` and repeat [manual discovery](docs/system-network-policies.md#manual-discovery)
+against the new `KUBECONFIG_FILE`. Review both `API_CIDRS` and `webhook_cidrs`.
+Set `controlPlane.clusterCidrs` in the site file to the reviewed `API_CIDRS`
+array. The manual inventory lacks the timestamp required by `--eks-inventory`,
+so omit that argument.
+
+```bash
+cd "$OCE_CHECKOUT"
+"${TF_TARGET_DIR:?}/../../scripts/prepare-profile" --target-dir "$TF_TARGET_DIR" \
+  --input "${OCC_INPUT_DIRECTORY:?}/site.json" \
+  --output "$OCC_INPUT_DIRECTORY/profile-input.json"
+```
+
+### Install from the prepared profile
 
 Use the installation procedure for your selected OCE release to prepare the
 namespace and Secrets, check prerequisites, and run `occ installation install`.
