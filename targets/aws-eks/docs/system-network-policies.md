@@ -109,8 +109,66 @@ kube apply --dry-run=server -f "$RUN_DIR/system-network-policies.json"
 kube apply -f "$RUN_DIR/system-network-policies.json"
 ```
 
-Prepare any other controllers' DNS, API, webhook, and peer policies. In
-`terraform.tfvars`, change the existing assignment to
+Prepare any other controllers' DNS, API, webhook, and peer policies.
+
+## Render platform controller policies
+
+`examples/platform-policies.py` renders a deterministic Kubernetes `List` of
+strict-mode `NetworkPolicy` objects for the six platform namespaces using the
+same verified kubeconfig, `KUBECTL_KUBERC=false` opt-out, Terraform
+`system_network` output, and `--inventory-eks` file (including both `apiCidrs`
+and `eks.webhookCidrs`):
+
+- **`cert-manager`**: DNS and Kubernetes API egress for `cert-manager`,
+  `cert-manager-cainjector`, and `cert-manager-webhook`, plus `webhookCidrs`
+  ingress to `cert-manager-webhook` on TCP `10250`.
+- **`envoy-gateway-system`**: DNS and Kubernetes API egress for
+  `envoy-gateway` (`app.kubernetes.io/name=gateway-helm`), topology-injector
+  webhook ingress from `webhookCidrs` on TCP `9443`, and internal xDS (`18000`)
+  plus rate-limit/metrics (`8081`, `19001`) traffic between `envoy-gateway` and
+  Envoy data-plane Pods.
+- **`external-secrets`**: DNS, Kubernetes API, and HTTPS (`443`) egress to
+  `sts_endpoint_ipv4` (and `secretsmanager_endpoint_ipv4` when present, or
+  `--secretsmanager-cidrs`) for `external-secrets`, DNS and API egress for
+  `external-secrets-cert-controller`, and `webhookCidrs` ingress to
+  `external-secrets-webhook` on TCP `10250`.
+- **`argocd`**: DNS egress for Argo CD components, Kubernetes API egress for
+  `argocd-application-controller`, `argocd-server`, and
+  `argocd-applicationset-controller`, intra-namespace traffic to
+  `argocd-repo-server` (`8081`) and `argocd-redis` (`6379`), and TCP `443`
+  egress from `argocd-repo-server` to `--git-egress-cidrs` (or public-only
+  `0.0.0.0/0` excluding RFC 1918, link-local, and CGNAT ranges by default).
+- **`agent-sandbox-system`**: DNS and Kubernetes API egress for
+  `agent-sandbox`, plus `webhookCidrs` ingress on TCP `9443`.
+- **`oce-system`**: DNS, Kubernetes API, and intra-peer TCP `8080` traffic for
+  `openshell-gateway` plus OCC API/worker TCP `8080` ingress and egress, DNS
+  and API egress for `openshell-certgen`, and `oce-initialization-dns-vip` for
+  the exact `kube-dns` Service ClusterIP `/32`.
+
+```bash
+python3 examples/platform-policies.py --inventory "$RUN_DIR/eks-addresses.json" \
+  --kubeconfig "$KUBECONFIG_FILE" --context "$CONTEXT" \
+  > "$RUN_DIR/platform-network-policies.json"
+kube apply --dry-run=server -f "$RUN_DIR/platform-network-policies.json"
+kube apply -f "$RUN_DIR/platform-network-policies.json"
+```
+
+Pass `--secretsmanager-cidrs` to override or supply Secrets Manager VPC
+endpoint `/32` addresses explicitly, and pass `--git-egress-cidrs` to lock
+`argocd-repo-server` HTTPS egress to explicit Git host CIDRs.
+
+> **EKS VPC CNI Service-port vs Pod-port reminder:** AWS VPC CNI NetworkPolicy
+> enforcement documents matching Service and container ports
+> ([AWS VPC CNI network policy](https://docs.aws.amazon.com/eks/latest/userguide/cni-network-policy.html)).
+> Several prerequisite webhooks expose Service port `443` mapped to a different
+> container port (`cert-manager-webhook` and `external-secrets-webhook` on
+> `10250`; `agent-sandbox` and the `envoy-gateway` topology injector on
+> `9443`). Inspect the deployed Pod labels (including HA Redis labels when
+> enabled) and verify real API-server admission and conversion through every
+> webhook after Pod replacement under strict mode rather than relying on Ready
+> rollout status alone.
+
+In `terraform.tfvars`, change the existing assignment to
 `strict_network_policy = true` and keep it set for future plans. From the AWS EKS
 target directory, review and apply the saved transition plan.
 
