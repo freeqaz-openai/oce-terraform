@@ -245,6 +245,31 @@ class RecoveryTest(unittest.TestCase):
         client.chmod(0o700)
         return client
 
+    def test_relative_plugin_paths_fail_before_contact_even_beside_an_allowed_name(self):
+        # Stock kubectl accepts the bare match even with a relative path in
+        # the same list. The OCE prerequisite check rejects that entire policy.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "approved"
+            policy = {
+                "apiVersion": "kubectl.config.k8s.io/v1beta1",
+                "kind": "Preference",
+                "credentialPluginPolicy": "Allowlist",
+                "credentialPluginAllowlist": [{"name": "aws"}, {"name": "bin/aws"}],
+            }
+            with patch.dict(os.environ, KUBERC=str(source), KUBECTL_KUBERC="true"), patch.object(
+                bootstrap, "run"
+            ) as command:
+                source.write_bytes(bootstrap.encode(policy))
+                with self.assertRaisesRegex(bootstrap.Stop, "policy-only"):
+                    bootstrap.Cluster({}, source, root, Mock())
+                command.assert_not_called()
+                policy["credentialPluginAllowlist"][1]["name"] = "/opt/bin/aws"
+                source.write_bytes(bootstrap.encode(policy))
+                staged, approved = bootstrap.pin_policy(source, root)
+                self.assertEqual(staged.read_bytes(), approved)
+                self.assertEqual(approved, source.read_bytes())
+
     def test_policy_withdrawal_or_client_replacement_stops_the_next_process(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -342,6 +342,8 @@ def pin_policy(source, directory):
         and all(
             isinstance(entry, dict)
             and set(entry) == {"name"}
+            and isinstance(entry["name"], str)
+            and ("/" not in entry["name"] or entry["name"].startswith("/"))
             and re.fullmatch(r"/?[A-Za-z0-9._+-]+(?:/[A-Za-z0-9._+-]+)*", entry["name"])
             and not set(entry["name"].split("/")) & {".", ".."}
             for entry in entries
