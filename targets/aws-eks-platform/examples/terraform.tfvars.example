@@ -1,0 +1,11 @@
+# Supply cluster and, optionally, secrets from the foundation outputs.
+# Replace the site URL and supply the approved OCE controller image digest.
+gitops = {
+  site_repo_url    = "https://git.example.invalid/platform/cluster.git"
+  controller_image = "registry.example.invalid/oce/controller@sha256:REPLACE"
+  # Optional mirror of the matching Envoy linux/amd64 image.
+  # envoy_image = "registry.example.invalid/envoyproxy/envoy@sha256:38e16aa834a6aa2ea3c9f3da85d832ad892b2bc49bdb1066bf60a0effe3ca756"
+}
+
+# Change to true only after installing and reviewing the platform policies.
+install_controllers = false
