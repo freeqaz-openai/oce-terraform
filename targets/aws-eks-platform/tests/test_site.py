@@ -1,6 +1,7 @@
 """Run the offline handoff against a disposable private session and real local Git."""
 
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -80,14 +81,17 @@ class SiteTest(unittest.TestCase):
         self.assertIn(expected, output)
         self.assertNotIn("never-export", output)
         self.assertEqual((self.data / "state.json").read_bytes(), bootstrap.encode(self.state))
+        return output
 
     def bind(self):
         self.command("before bootstrap")
         self.git("add", "oce/values.yaml")
         self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "site")
-        self.state.update(phase="bootstrapped", revision=self.git("rev-parse", "HEAD"))
+        self.state.update(
+            phase="bootstrapped", revision=self.git("rev-parse", "HEAD"), id=ID, bootstrap_uid="job1"
+        )
         self.record()
-        self.command("run bind")
+        self.assertIn(ID, self.command("run bind"))
         self.stage("verify")
         self.state.update(phase="bound")
         self.record()
@@ -102,9 +106,31 @@ class SiteTest(unittest.TestCase):
         self.assertNotIn(b"never-export", self.target.read_bytes())
         self.assertEqual(self.git("diff", "--cached", "--name-only"), "")
         self.command("already present")
-        self.state.update(phase="active")
+        self.state.update(phase="active", verify_uid="job2", accepted={"private": "never-export"})
         self.record()
-        self.command("Already active")
+        receipt = self.command("last recorded phase is active")
+        self.assertEqual(
+            json.loads(receipt.splitlines()[0]), {"id": ID, "bootstrap_uid": "job1", "verify_uid": "job2"}
+        )
+
+    def test_activation_cannot_export_extra_values_even_with_a_matching_digest(self):
+        self.bind()
+        previous = self.target.read_bytes()
+        path = self.data / "verify-values.yaml"
+        extra = bootstrap.encode({**json.loads(path.read_bytes()), "unrelated": "never-export"})
+        self.save(path, extra)
+        self.state["verify"]["values"] = sha256(extra).hexdigest()
+        self.record()
+        self.command("Unexpected changes beyond", False)
+        self.assertEqual(self.target.read_bytes(), previous)
+
+    def test_refuses_a_private_run_directory_inside_the_site(self):
+        moved = self.site / "private"
+        self.run_dir.rename(moved)
+        self.run_dir = moved
+        self.data = moved / "argo"
+        self.command("outside Git", False)
+        self.assertFalse(self.target.exists())
 
     def test_pending_changed_values_or_wrong_origin_never_create_site_file(self):
         pending = self.data / "pending.json"

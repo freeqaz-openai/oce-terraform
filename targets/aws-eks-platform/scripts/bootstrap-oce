@@ -590,21 +590,29 @@ def fresh(k):
     k.absent("", "namespace", "oce-installation-secrets-701fc2992ed5caa")
 
 
+def phase_values(values, phase, checksum):
+    verify = phase == "verify"
+    name = "occ-installation-r2" if verify else "occ-installation-startup"
+    values["installation"].update(secretName=name, argoCD={"phase": phase})
+    values["controlPlane"]["installationChecksum"] = checksum
+    values["worker"]["replicaCount"] = int(verify)
+    return values
+
+
 def stage(k, state, data, values, installation, installation_id):
     phase = "verify" if installation_id else "bootstrap"
-    name = "occ-installation-r2" if installation_id else "occ-installation-startup"
     raw = encode(installation)
+    checksum = sha256(raw).hexdigest()
+    values = phase_values(values, phase, checksum)
+    name = values["installation"]["secretName"]
     obj = k.create(secret(name, {"installation.yaml": raw}, installation_id))
-    values["installation"].update(secretName=name, argoCD={"phase": phase})
-    values["controlPlane"]["installationChecksum"] = sha256(raw).hexdigest()
-    values["worker"]["replicaCount"] = int(bool(installation_id))
     content = encode(values)
     write(data / f"{phase}-values.yaml", content)
     write(data / f"{phase}-installation.json", raw)
     state[phase] = {
         "secret": name,
         "uid": obj["metadata"]["uid"],
-        "checksum": sha256(raw).hexdigest(),
+        "checksum": checksum,
         "values": sha256(content).hexdigest(),
     }
     print(
@@ -878,19 +886,30 @@ TRANSITIONS = {
 }
 
 
+def show_ids(state):
+    if "id" in state:
+        print(json.dumps({key: state[key] for key in ("id", "bootstrap_uid", "verify_uid") if key in state}))
+
+
 def prepare_site(root, config, state, data):
     # Reuse completed phase outputs. Only the live stages advance state.
+    show_ids(state)
     phase = state["phase"]
     if phase == TRANSITIONS["bind"][0]:
         print("Check the Gateway and policy, then run bind before preparing verification.")
         return
     if phase == TRANSITIONS["repeat"][0]:
-        print("Already active. Inspect the recorded IDs before an explicit repeat.")
+        print("The last recorded phase is active. Inspect the recorded IDs before an explicit repeat.")
         return
     first = phase == TRANSITIONS["bootstrap"][0]
     require(first or phase == TRANSITIONS["activate"][0], "Complete dependencies and prepare first")
     values = site_values(data, state, "bootstrap" if first else "verify")
     remote = config["applications"]["occ/application"]["spec"]["sources"][1]["repoURL"]
+    require(
+        not data.parent.resolve().is_relative_to(root.resolve())
+        and not root.resolve().is_relative_to(data.parent.resolve()),
+        "Keep the private run directory outside Git and separate from the site checkout",
+    )
     require(
         Path(git(root, "rev-parse", "--show-toplevel").decode().rstrip("\n")) == root.resolve(),
         "Use the root of the site checkout",
@@ -924,6 +943,12 @@ def prepare_site(root, config, state, data):
             "Return to the reviewed bootstrap commit",
         )
         site_commit(root, remote, state["revision"], previous)
+        checksum = state["verify"]["checksum"]
+        require(
+            re.fullmatch("[0-9a-f]{64}", checksum)
+            and encode(phase_values(json.loads(previous), "verify", checksum)) == values,
+            "Unexpected changes beyond the activation settings",
+        )
         require(current in (previous, values), "Preserve local changes to the bootstrap site file")
     if current == values:
         print("Exact site values already present. No file changed.")
@@ -950,7 +975,7 @@ def execute(args):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         pending = data / "pending.json"
         require(
-            not pending.exists(),
+            not os.path.lexists(pending),
             "Unresolved attempt in argo/pending.json. Inspect it before any further write.",
         )
         path = data / "state.json"
@@ -959,6 +984,7 @@ def execute(args):
             json.loads(private(path).read_bytes()) if path.exists() else {"phase": "new", "config": digest}
         )
         if args.stage == "site":
+            os.environ["GIT_ALLOW_PROTOCOL"] = ""
             require(state["config"] == digest, "Changed platform handoff")
             return prepare_site(args.site, config, state, data)
         before, after = TRANSITIONS[args.stage]
@@ -1011,6 +1037,7 @@ def execute(args):
         replace_record(path, state)
         pending.rename(directory / "intent.json")
         print(f"Completed {args.stage}. Recorded phase {after}.")
+        show_ids(state)
 
 
 def main():

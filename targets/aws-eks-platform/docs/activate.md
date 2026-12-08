@@ -72,8 +72,12 @@ those steps.
 
 ## Bootstrap with zero workers
 
+Run `"${go_oce[@]}" prepare "${owner[@]}"` once. Inspect the resulting
+`$RUN_DIR/argo/bootstrap-values.yaml` for credentials before copying it
+into the private site checkout. Keep the whole run directory outside Git.
+Use the same offline command here and after binding.
+
 ```bash
-"${go_oce[@]}" prepare "${owner[@]}"
 "${go_oce[@]}" site --site "${SITE:?}"
 ```
 
@@ -89,21 +93,21 @@ you already staged the file, inspect the index and complete the protected
 review. A local match cannot confirm publication or live state. On a
 pending attempt, follow [recovery](recovery.md) before continuing.
 
-The site file is JSON, which Helm accepts as YAML. Inspect it for private credentials
-before publishing. Commit **only the reviewed site file** through your usual
-protected workflow. Keep the run directory out of Git. Use the published
-commit checked out locally in `SITE`. The helper checks its bytes.
+Helm accepts the generated JSON as YAML. Submit **only the reviewed site
+file** through your usual protected workflow. Check out the published
+commit in `SITE`. The helper checks its bytes.
 
 ```bash
 "${go_oce[@]}" bootstrap "${session[@]}" --site "$SITE" --revision "$(git -C "$SITE" rev-parse HEAD)"
-jq '{phase,id,bootstrap_uid}' "$RUN_DIR/argo/state.json"
 ```
 
 The helper creates the protected project and Application. It requests a
 full, unpruned sync through the destination cluster. It checks the operation,
 both revisions, retained Job, Gateway and Deployments. It runs the pinned
 OCE request helper inside the ready API Pod, passing the operator key on
-stdin. Keep the authenticated `GET /installation` ID and bootstrap Job UID.
+stdin. Keep the authenticated `GET /installation` ID and bootstrap Job UID
+printed on completion. Running `site` again shows the last recorded IDs
+and the next step without contacting the cluster.
 
 ## Bind and verify
 
@@ -128,13 +132,14 @@ Inspect the Gateway listener and certificate status as well.
 
 Binding verifies the same administrator access, reads the ready peers of
 the pinned private Envoy Service and creates a new immutable Installation
-Secret. Review `$RUN_DIR/argo/verify-installation.json` privately. Verify the
+Secret. The offline command checks that the only changes from the reviewed
+bootstrap values are the phase, Secret name, checksum and worker count.
+Review `$RUN_DIR/argo/verify-installation.json` privately. Verify the
 runtime pins and exact proxy peers. Review and publish the changed site
 file, then use that new commit.
 
 ```bash
 "${go_oce[@]}" activate "${session[@]}" --site "$SITE" --revision "$(git -C "$SITE" rev-parse HEAD)"
-jq '{phase,id,bootstrap_uid,verify_uid}' "$RUN_DIR/argo/state.json"
 "${go_oce[@]}" repeat "${session[@]}"
 ```
 
@@ -142,6 +147,7 @@ Activation changes the protected ID, site revision, Secret, checksum and
 worker count in one guarded Application update. A new verification hook
 must succeed before rollout. Repeat requires another successful hook with
 a new UID, the original bootstrap Job and the same authenticated Installation.
+Compare the IDs printed after each sync.
 Keep the original owner files. Retire the bootstrap Secret yourself only
 after verifying the transition and checking all consumers. The service key
 has a separate expiry and rotation procedure.
