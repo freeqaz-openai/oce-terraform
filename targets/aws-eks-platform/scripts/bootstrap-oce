@@ -259,9 +259,13 @@ def validate_job(job, installation_id):
     return job["metadata"]["uid"]
 
 
+def site_origin(root, remote):
+    require(git(root, "remote", "get-url", "origin").decode().strip() == remote, "Wrong site repository")
+
+
 def site_commit(root, remote, revision, expected):
     require(re.fullmatch("[0-9a-f]{40}", revision), "Use the reviewed site commit")
-    require(git(root, "remote", "get-url", "origin").decode().strip() == remote, "Wrong site repository")
+    site_origin(root, remote)
     entry = git(root, "ls-tree", revision, "--", "oce/values.yaml")
     require(entry.startswith(b"100644 blob "), "Commit a regular oce/values.yaml file")
     require(git(root, "show", revision + ":oce/values.yaml") == expected, "Commit the exact staged site file")
@@ -874,6 +878,68 @@ TRANSITIONS = {
 }
 
 
+def prepare_site(root, config, state, data):
+    # Reuse completed phase outputs. Only the live stages advance state.
+    phase = state["phase"]
+    if phase == TRANSITIONS["bind"][0]:
+        print("Check the Gateway and policy, then run bind before preparing verification.")
+        return
+    if phase == TRANSITIONS["repeat"][0]:
+        print("Already active. Inspect the recorded IDs before an explicit repeat.")
+        return
+    first = phase == TRANSITIONS["bootstrap"][0]
+    require(first or phase == TRANSITIONS["activate"][0], "Complete dependencies and prepare first")
+    values = site_values(data, state, "bootstrap" if first else "verify")
+    remote = config["applications"]["occ/application"]["spec"]["sources"][1]["repoURL"]
+    require(
+        Path(git(root, "rev-parse", "--show-toplevel").decode().rstrip("\n")) == root.resolve(),
+        "Use the root of the site checkout",
+    )
+    site_origin(root, remote)
+    directory = root / "oce"
+    target = directory / "values.yaml"
+    require(
+        not directory.is_symlink() and not os.path.lexists(directory / ".git"),
+        "Use a regular oce directory in the site checkout",
+    )
+    require(
+        not git(root, "diff", "--cached", "--name-only", "--no-ext-diff", "--no-textconv", "--", "oce"),
+        "Review staged changes under oce first",
+    )
+    current = None
+    if os.path.lexists(target):
+        info = target.lstat()
+        require(
+            stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o111,
+            "Expected an owned, non-executable regular site file",
+        )
+        current = target.read_bytes()
+    if first:
+        require(not git(root, "ls-files", "--", "oce/values.yaml"), "Review the existing tracked site file")
+        require(current in (None, values), "Refusing to replace an existing site file")
+    else:
+        previous = site_values(data, state, "bootstrap")
+        require(
+            git(root, "rev-parse", "HEAD").decode().strip() == state["revision"],
+            "Return to the reviewed bootstrap commit",
+        )
+        site_commit(root, remote, state["revision"], previous)
+        require(current in (previous, values), "Preserve local changes to the bootstrap site file")
+    if current == values:
+        print("Exact site values already present. No file changed.")
+    else:
+        directory.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=directory) as temporary:
+            candidate = Path(temporary) / "values.yaml"
+            write(candidate, values)
+            if first:
+                os.link(candidate, target)
+            else:
+                os.replace(candidate, target)
+    action = "bootstrap" if first else "activate"
+    print(f"Review oce/values.yaml, confirm protected publication and check out that commit before {action}.")
+
+
 def execute(args):
     run_dir = private(args.run_dir, directory=True)
     config = json.loads(private(run_dir / "platform.json").read_bytes())
@@ -892,6 +958,9 @@ def execute(args):
         state = (
             json.loads(private(path).read_bytes()) if path.exists() else {"phase": "new", "config": digest}
         )
+        if args.stage == "site":
+            require(state["config"] == digest, "Changed platform handoff")
+            return prepare_site(args.site, config, state, data)
         before, after = TRANSITIONS[args.stage]
         require(
             state["phase"] == before and state["config"] == digest,
@@ -954,6 +1023,8 @@ def main():
         "--policy", required=True, type=Path, help="Approved absolute kuberc plugin policy path"
     )
     stages = parser.add_subparsers(dest="stage", required=True)
+    site = stages.add_parser("site", help="Prepare local site values for review offline")
+    site.add_argument("--site", required=True, type=Path, help="Private deployment checkout")
     for name in TRANSITIONS:
         stage_parser = stages.add_parser(name)
         if name != "dependencies":

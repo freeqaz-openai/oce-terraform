@@ -74,12 +74,22 @@ those steps.
 
 ```bash
 "${go_oce[@]}" prepare "${owner[@]}"
-mkdir -p "${SITE:?}/oce"
-cp "$RUN_DIR/argo/bootstrap-values.yaml" "$SITE/oce/values.yaml"
+"${go_oce[@]}" site --site "${SITE:?}"
 ```
 
-Preparation creates immutable startup and administrator Secrets. The site
-file is JSON, which Helm accepts as YAML. Inspect it for private credentials
+Preparation creates immutable startup and administrator Secrets. The offline
+`site` command checks the private record, origin and staged values digest.
+It creates `oce/values.yaml` locally and leaves the Git index unchanged.
+After binding, run the same command from the reviewed bootstrap commit.
+It replaces only the original bootstrap bytes. Keep the checkout exclusive.
+
+To resume, rerun **only** `site` with the same arguments before staging.
+It leaves matching bytes intact and prints the next operator action. If
+you already staged the file, inspect the index and complete the protected
+review. A local match cannot confirm publication or live state. On a
+pending attempt, follow [recovery](recovery.md) before continuing.
+
+The site file is JSON, which Helm accepts as YAML. Inspect it for private credentials
 before publishing. Commit **only the reviewed site file** through your usual
 protected workflow. Keep the run directory out of Git. Use the published
 commit checked out locally in `SITE`. The helper checks its bytes.
@@ -113,7 +123,7 @@ Inspect the Gateway listener and certificate status as well.
 
 ```bash
 "${go_oce[@]}" bind "${session[@]}"
-cp "$RUN_DIR/argo/verify-values.yaml" "$SITE/oce/values.yaml"
+"${go_oce[@]}" site --site "$SITE"
 ```
 
 Binding verifies the same administrator access, reads the ready peers of
