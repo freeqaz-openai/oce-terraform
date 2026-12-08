@@ -97,6 +97,20 @@ stdin. Keep the authenticated `GET /installation` ID and bootstrap Job UID.
 
 ## Bind and verify
 
+Check the translated Service and the current Gateway policy before binding.
+Inspect the Gateway listener and certificate status as well.
+
+```bash
+"${k[@]}" -n envoy-gateway-system get service occ-gateway-362888b35fce -o json |
+  jq -e '.spec.type == "ClusterIP" and any(.spec.ports[];
+    .protocol == "TCP" and .port == 443 and .targetPort == 10443)'
+"${k[@]}" -n oce-system get securitypolicy.gateway.envoyproxy.io oce-agent-gateways-api-key -o json |
+  jq -e 'any(.status.ancestors[]?;
+    .ancestorRef.name == "oce-agent-gateways" and
+    .controllerName == "gateway.envoyproxy.io/gatewayclass-controller" and
+    any(.conditions[]?; .type == "Accepted" and .status == "True"))'
+```
+
 ```bash
 "${go_oce[@]}" bind "${session[@]}"
 cp "$RUN_DIR/argo/verify-values.yaml" "$SITE/oce/values.yaml"
@@ -144,7 +158,11 @@ save_session
 ```
 
 Follow [browser access](https://github.com/openclaw/openclaw-enterprise/blob/fbfd678c5923c91607d09c155a8ceaae7a954f29/docs/snippets/openshell-quickstart/cluster-browser-access.md)
-with your protected files. Continue at
+with your protected files. **Before running kubectl in the second terminal
+or any resumed session**, set `POLICY_FILE` to the approved local absolute
+path and run `export KUBERC="${POLICY_FILE:?}"`. Use the approved client with
+`KUBECTL_KUBERC` unset or `true`. The saved OCE session does not restore
+this policy. Continue at
 [Apply tenant bindings](https://github.com/openclaw/openclaw-enterprise/blob/fbfd678c5923c91607d09c155a8ceaae7a954f29/docs/snippets/openshell-quickstart/cluster-installation.md#apply-tenant-bindings),
 including restricted Pod Security, per-tenant supervisor grants and per-Agent
 Gateway grants. Skip helpers that depend on Helm history. With an approved
@@ -152,3 +170,19 @@ model binding, [deploy an Agent](https://github.com/openclaw/openclaw-enterprise
 Write a workspace marker, repeat verification, read it back and request a
 new turn. Verify admission, routing, allowed and denied connections and
 actual model execution separately.
+
+
+On the backing namespace, check that its `openclaw-enterprise.io/gateway`
+label matches the private listener selector. Select the actual Agent
+HTTPRoute as `ROUTE` and verify the parent. Check the
+[routing and file-access controls](https://github.com/openclaw/openclaw-enterprise/blob/fbfd678c5923c91607d09c155a8ceaae7a954f29/docs/guides/deploy/workspace-routing.md#verify-routing-and-file-access),
+including rejection of an invalid API key. A rendered Gateway alone cannot
+verify cross-namespace attachment.
+
+```bash
+"${k[@]}" -n "${TENANT_NAMESPACE:?}" get httproute "${ROUTE:?}" -o json |
+  jq -e 'any(.status.parents[]?;
+    .parentRef.name == "oce-agent-gateways" and .parentRef.namespace == "oce-system" and
+    any(.conditions[]?; .type == "Accepted" and .status == "True") and
+    any(.conditions[]?; .type == "ResolvedRefs" and .status == "True"))'
+```

@@ -3,7 +3,7 @@ resource "helm_release" "cert_manager" {
   name       = "cert-manager"
   repository = "https://charts.jetstack.io"
   chart      = "cert-manager"
-  version    = "v1.18.4"
+  version    = "v1.21.3"
   namespace  = kubernetes_namespace_v1.platform["cert-manager"].metadata[0].name
   wait       = true
   timeout    = 600
@@ -22,7 +22,7 @@ resource "helm_release" "envoy_gateway" {
   name       = "envoy-gateway"
   repository = "oci://docker.io/envoyproxy"
   chart      = "gateway-helm"
-  version    = "v1.6.7"
+  version    = "v1.9.4"
   namespace  = kubernetes_namespace_v1.platform["envoy-gateway-system"].metadata[0].name
   wait       = true
   timeout    = 600

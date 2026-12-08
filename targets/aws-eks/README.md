@@ -125,6 +125,13 @@ terraform apply foundation.tfplan
 
 ## 2. Select the applied cluster
 
+For the [Argo CD example](../aws-eks-platform/), select the credential owner's
+approved kuberc policy **before any kubectl read**. Use a qualified client,
+leave `KUBECTL_KUBERC` unset or `true`, set `POLICY_FILE` to the absolute
+policy path and run `export KUBERC="${POLICY_FILE:?}"`. Carry that policy
+into every new operator shell. The policy renderer has a separate,
+command-local exception requiring the credential owner's permission.
+
 Use AWS credentials for the configured operator role and run from a host that
 can reach the Kubernetes API. Keep the run directory for later verification
 and cleanup. The handoff compares the applied Terraform output with the active

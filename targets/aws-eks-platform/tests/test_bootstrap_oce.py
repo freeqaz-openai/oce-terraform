@@ -239,6 +239,55 @@ class IdentityTest(unittest.TestCase):
 
 
 class RecoveryTest(unittest.TestCase):
+    def test_withdrawal_or_policy_replacement_stops_the_next_kubectl_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "approved"
+            raw = json.dumps(
+                {
+                    "apiVersion": "kubectl.config.k8s.io/v1beta1",
+                    "kind": "Preference",
+                    "credentialPluginPolicy": "Allowlist",
+                    "credentialPluginAllowlist": [{"name": "aws"}],
+                }
+            ).encode()
+            source.write_bytes(raw)
+            config = {
+                "cluster": {
+                    "name": "test",
+                    "endpoint": "https://example.invalid",
+                    "region": "us-east-2",
+                    "certificate_authority_data": "fixture",
+                },
+                "namespaces": dict.fromkeys(
+                    ["argocd", "cert-manager", "envoy-gateway-system", "agent-sandbox-system", "oce-system"],
+                    "uid",
+                ),
+                "secret_store": None,
+            }
+            with patch.dict(os.environ, KUBECTL_KUBERC="true", KUBERC=str(source)), patch.object(
+                bootstrap, "run"
+            ) as command:
+                command.side_effect = [
+                    b'{"clientVersion":{"gitVersion":"v1.35.0","platform":"linux/amd64"}}'
+                ] + [b'{"metadata":{"uid":"uid"}}'] * len(config["namespaces"])
+                cluster = bootstrap.Cluster(config, source, root, Mock())
+                command.reset_mock()
+                for path in (source, root / "kuberc"):
+                    with self.subTest(path=path):
+                        path.write_text('{"credentialPluginPolicy":"DenyAll"}')
+                        with self.assertRaisesRegex(bootstrap.Stop, "policy changed"):
+                            cluster.create({"kind": "ConfigMap", "metadata": {"name": "example"}})
+                        path.unlink()
+                        with self.assertRaisesRegex(bootstrap.Stop, "unavailable"):
+                            cluster.get("argocd", "application", "oce")
+                        path.symlink_to(root / "kubeconfig")
+                        with self.assertRaisesRegex(bootstrap.Stop, "unavailable"):
+                            cluster.get("argocd", "application", "oce")
+                        path.unlink()
+                        path.write_bytes(raw)
+                command.assert_not_called()
+
     def test_pending_attempt_and_wrong_phase_refuse_before_contact(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

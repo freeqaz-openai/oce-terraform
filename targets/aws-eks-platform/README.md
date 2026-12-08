@@ -16,11 +16,27 @@ remain unverified.
 | Owner | Resources |
 | --- | --- |
 | [EKS foundation](../aws-eks/) | Network, nodes, CSI, optional [database and secret records](../aws-eks/docs/managed-services.md) |
-| This Terraform root | StorageClass, namespaces, cert-manager 1.18.4, Envoy Gateway 1.6.7, optional External Secrets Operator (ESO) 2.15.0 and Argo CD 3.6.4 (chart 10.20.4) |
+| This Terraform root | StorageClass, namespaces, cert-manager 1.21.3, Envoy Gateway 1.9.4, optional External Secrets Operator (ESO) 2.15.0 and Argo CD 3.6.4 (chart 10.20.4) |
 | Operator | Network policies, GatewayClass, optional namespaced ESO mappings, Argo projects and Applications, private inputs and receipts |
 | Argo CD | Agent Sandbox 0.5.2, OpenShell 0.1.11 and the [pinned OCE chart](https://github.com/openclaw/openclaw-enterprise/tree/d8a68b6edd22374a5f6abde7ab4d8265d7b577bf/deploy/helm/openclaw-enterprise) |
 
+Use the pinned Envoy Gateway **1.9.4** and its matching proxy. The older
+1.6.7 controller in earlier OCE examples is affected by a
+[cluster-wide Secret access vulnerability](https://github.com/envoyproxy/gateway/security/advisories/GHSA-gmx8-fhfh-mgjx).
+Restrict Gateway and EnvoyProxy writes across every namespace. This example
+also uses [cert-manager 1.21.3](https://cert-manager.io/docs/releases/).
+Earlier runtime results do not qualify this combination. Verify the live
+Service ports, proxy image, route attachment, key enforcement and tenant
+isolation before giving an Agent access to credentials.
+
 ## 1. Prepare the controller namespaces
+
+Before the first foundation kubectl read, use the credential owner's
+approved client and policy described below. Run
+`export KUBERC="${POLICY_FILE:?}"` in each operator shell. Leave
+`KUBECTL_KUBERC` unset or `true`. Stop if these settings conflict with an
+existing policy. The helper rechecks both the original and staged policy
+bytes before each kubectl invocation. It cannot cancel an in-flight request.
 
 Complete the foundation guide through **Select the applied cluster**. Keep
 its Bash session, private run directory and direct API access. Skip the
@@ -67,8 +83,11 @@ cp -n examples/terraform.tfvars.example terraform.tfvars
 ```
 
 Edit `terraform.tfvars`. Use the private HTTPS repository URL without
-credentials and approved controller and Envoy image digests. Prepare the
-matching runtime digest separately. Ensure pull access on both pools and
+credentials and an approved OCE controller digest. Prepare the matching
+OCE runtime digest separately. The default proxy is Envoy Gateway's
+[distroless-v1.39.6 image](https://github.com/envoyproxy/gateway/blob/v1.9.4/api/v1alpha1/shared_types.go).
+For a private mirror, supply the same index digest or its exact Linux AMD64
+manifest digest as shown in the example. Ensure pull access on both pools and
 Git HTTPS access for the repository server. The [Application templates](applications/)
 come from [this OCE revision](https://github.com/openclaw/openclaw-enterprise/tree/d8a68b6edd22374a5f6abde7ab4d8265d7b577bf/deploy/examples/argocd)
 under its [license](applications/LICENSE). Review their pins and permissions.

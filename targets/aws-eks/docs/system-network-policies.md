@@ -131,8 +131,8 @@ the standalone Argo CD install has different labels and a Redis init container.
 
 | Namespace | Release and scope |
 | --- | --- |
-| `cert-manager` | `cert-manager` v1.18.4, including its startup check. Assumes internal certificates. Add issuer-specific access for external issuers. |
-| `envoy-gateway-system` | `envoy-gateway` v1.6.7 and its certificate Job. Allows xDS from OCE proxies. The OCE chart owns proxy policies. |
+| `cert-manager` | `cert-manager` v1.21.3, including its startup check. Assumes internal certificates. Add issuer-specific access for external issuers. |
+| `envoy-gateway-system` | `envoy-gateway` v1.9.4 and its certificate Job. Allows xDS from OCE proxies. The OCE chart owns proxy policies. |
 | `argocd` | `argo-cd` chart 10.20.4, single Redis, local cluster, no Dex or notifications. Use port forwarding for operator access. |
 | `external-secrets` | Optional `external-secrets` 2.15.0. Only the controller needs regional STS and Secrets Manager over HTTPS. |
 | `agent-sandbox-system` | `agent-sandbox` 0.5.2 and its conversion webhook. |

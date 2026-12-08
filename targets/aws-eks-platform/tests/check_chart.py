@@ -6,6 +6,7 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 import os
+import runpy
 from pathlib import Path
 import subprocess
 import sys
@@ -48,13 +49,11 @@ def manifests(content):
     return [json.loads(line) for line in docs.splitlines() if line and line != b"null"]
 
 
-def controller_objects(release, archive=None):
+def controller_objects(release):
     repository = release["repository"]
     chart = release["chart"]
     flags = []
-    if archive:
-        chart = archive
-    elif repository.startswith("oci://"):
+    if repository.startswith("oci://"):
         chart = repository + "/" + chart
     else:
         flags = ["--repo", repository]
@@ -70,7 +69,7 @@ def controller_objects(release, archive=None):
             "--version",
             release["version"],
             "--kube-version",
-            "1.35.0",
+            "1.36.0",
             *flags,
             "-f",
             "-",
@@ -133,7 +132,7 @@ def inputs(oce, config, run_dir):
     bootstrap.write(run_dir / "values.json", values)
 
 
-def render(oce, app, site):
+def render(oce, app, site, kubernetes="1.36.0"):
     chart, ref = app["spec"]["sources"]
     assert chart["targetRevision"] == bootstrap.CHART
     assert chart["helm"]["valueFiles"] == ["$" + ref["ref"] + "/oce/values.yaml"]
@@ -145,7 +144,7 @@ def render(oce, app, site):
         "--namespace",
         app["spec"]["destination"]["namespace"],
         "--kube-version",
-        "1.35.0",
+        kubernetes,
         "-f",
         site,
         "-f",
@@ -160,6 +159,16 @@ class ChartTest(unittest.TestCase):
         if not ADDONS:
             self.skipTest("Use --controllers to fetch and render all four platform charts")
         self.assertEqual(len(releases()), 4)
+        renderer = runpy.run_path(str(ROOT.parent / "aws-eks/examples/platform-policies.py"))
+        inventory = {"apiCidrs": ["10.1.0.1/32"], "eks": {"webhookCidrs": ["10.1.0.2/32"]}}
+        policies = list(
+            renderer["render"](
+                inventory,
+                "172.20.0.10",
+                renderer["git_peers"](["10.1.0.3/32"]),
+                renderer["host_cidrs"](["10.1.0.4"]),
+            )
+        )
         for release in releases():
             with self.subTest(chart=release["chart"]):
                 docs = controller_objects(release)
@@ -168,6 +177,16 @@ class ChartTest(unittest.TestCase):
                 for workload in workloads:
                     pod = workload["spec"]["template"]["spec"]
                     self.assertEqual(pod["nodeSelector"]["oce-role"], "control")
+                    labels = workload["spec"]["template"]["metadata"]["labels"]
+                    matches = [
+                        policy
+                        for policy in policies
+                        if policy["metadata"]["namespace"] == release["namespace"]
+                        and policy["spec"]["podSelector"]["matchLabels"].items() <= labels.items()
+                    ]
+                    self.assertEqual(
+                        len(matches), 1, f"Check platform policy coverage for {workload['metadata']['name']}"
+                    )
                 if release["name"] == "argo-cd":
                     self.assertFalse(any(d["kind"] == "NetworkPolicy" for d in docs))
                 if release["name"] == "external-secrets":
@@ -235,6 +254,11 @@ class ChartTest(unittest.TestCase):
                 values = json.loads(bootstrap.site_values(root, state, phase))
                 app = bootstrap.application(template, values, "a" * 40, identity)
                 docs = render(OCE, app, site)
+                self.assertEqual(docs, render(OCE, app, site, "1.35.0"))
+                proxy = bootstrap.one((d for d in docs if d["kind"] == "EnvoyProxy"), "EnvoyProxy")
+                provider = proxy["spec"]["provider"]["kubernetes"]
+                self.assertEqual(provider["envoyService"]["name"], "occ-gateway-362888b35fce")
+                self.assertEqual(provider["envoyDeployment"]["container"]["image"], config["envoy_image"])
                 job = bootstrap.one((d for d in docs if d["kind"] == "Job"), "chart Job")
                 self.assertEqual(job["metadata"]["name"], "oce-" + phase)
                 annotations = job["metadata"]["annotations"]

@@ -4,7 +4,9 @@
 
 Stop other writers and preserve the original private directory, keys,
 database and volumes. Use the original kubeconfig, context and approved
-plugin policy. Each attempt has a directory under `$RUN_DIR/argo`.
+plugin policy. In every resumed shell set `POLICY_FILE` to the approved
+absolute path and run `export KUBERC="${POLICY_FILE:?}"` before any kubectl
+read. Leave `KUBECTL_KUBERC` unset or `true`. Each attempt has a directory under `$RUN_DIR/argo`.
 `state.json` records the last completed phase. `pending.json` means a write
 may have started. Its attempt directory contains the intended writes in
 `writes.jsonl` and any comparison, accepted Application and operation

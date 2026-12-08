@@ -306,6 +306,17 @@ def credentials(path):
     return data
 
 
+def policy_bytes(path):
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), "Expected a regular kuberc policy file")
+            raw = stream.read(65537)
+    except OSError:
+        raise Stop("The approved or staged kuberc policy is unavailable") from None
+    require(len(raw) <= 65536, "Unexpected kuberc policy size")
+    return raw
+
+
 def pin_policy(source, directory):
     # Preserve the credential owner's exact policy. Reject preferences that
     # can rewrite a kubectl invocation or silently select another plugin mode.
@@ -315,9 +326,8 @@ def pin_policy(source, directory):
         and os.environ.get("KUBERC", str(source)) == str(source),
         "Select the approved absolute kuberc path with preferences enabled",
     )
-    info = source.lstat()
-    require(stat.S_ISREG(info.st_mode) and info.st_size <= 65536, "Expected a regular kuberc policy file")
-    text = source.read_text()
+    raw = policy_bytes(source)
+    text = raw.decode()
     policy = json.loads(text)
     required = {"apiVersion", "kind", "credentialPluginPolicy", "credentialPluginAllowlist"}
     entries = policy.get("credentialPluginAllowlist")
@@ -339,20 +349,21 @@ def pin_policy(source, directory):
         "Use the approved policy-only v1beta1 JSON allowlist. Stop if policy denies execution.",
     )
     path = directory / "kuberc"
-    write(path, text.encode())
-    return path
+    write(path, raw)
+    return path, raw
 
 
 class Cluster:
     def __init__(self, config, policy, directory, checkpoint):
         self.checkpoint = checkpoint
-        policy = pin_policy(policy, directory)
+        self.policy = policy
+        self.staged_policy, self.approved = pin_policy(policy, directory)
         path = directory / "kubeconfig"
         write(path, encode(kubeconfig(config["cluster"])))
         self.command = [
             "kubectl",
             "--kuberc",
-            str(policy),
+            str(self.staged_policy),
             "--kubeconfig",
             str(path),
             "--context",
@@ -376,6 +387,12 @@ class Cluster:
             )
 
     def call(self, ns, *args, data=None):
+        # A long sync can outlive the credential owner's approval. This check
+        # cannot cancel a request already in flight. Stop before the next one.
+        require(
+            policy_bytes(self.policy) == self.approved == policy_bytes(self.staged_policy),
+            "The approved or staged kuberc policy changed",
+        )
         namespace = ["-n", ns] if ns else []
         return run("kubectl " + " ".join(args[:2]), *self.command, *namespace, *args, data=data)
 

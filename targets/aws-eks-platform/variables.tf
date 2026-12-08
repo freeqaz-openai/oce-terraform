@@ -49,22 +49,32 @@ variable "secrets" {
   }
 }
 
+# Envoy Gateway 1.9.4 ships distroless-v1.39.6. Mirrors can retain
+# either its image index or the exact linux/amd64 child manifest.
+locals {
+  proxy_index = "sha256:1cac8b3a2f72d5a0918f54d7b49e68aae0b0ba325c2d50c8a9a3fff7a4d1f994"
+  proxy_amd64 = "sha256:38e16aa834a6aa2ea3c9f3da85d832ad892b2bc49bdb1066bf60a0effe3ca756"
+  envoy_image = coalesce(var.gitops.envoy_image, "docker.io/envoyproxy/envoy@${local.proxy_index}")
+}
+
 variable "gitops" {
   description = "Private HTTPS site repository and approved controller and Envoy image references."
   type = object({
     site_repo_url    = string
     controller_image = string
-    envoy_image      = string
+    envoy_image      = optional(string)
   })
   nullable = false
 
   validation {
     condition = (
       can(regex("^https://[A-Za-z0-9.-]+(/[A-Za-z0-9_.-]+)+[.]git$", var.gitops.site_repo_url)) &&
-      alltrue([for image in [var.gitops.controller_image, var.gitops.envoy_image] :
-        can(regex("^[A-Za-z0-9][A-Za-z0-9.:-]*/[A-Za-z0-9._/-]+@sha256:[0-9a-f]{64}$", image))
-      ])
+      can(regex("^[A-Za-z0-9][A-Za-z0-9.:-]*/[A-Za-z0-9._/-]+@sha256:[0-9a-f]{64}$", var.gitops.controller_image)) &&
+      (var.gitops.envoy_image == null ? true : (
+        can(regex("^[A-Za-z0-9][A-Za-z0-9.:-]*/[A-Za-z0-9._/-]+@sha256:[0-9a-f]{64}$", var.gitops.envoy_image)) &&
+        contains([local.proxy_index, local.proxy_amd64], try(split("@", var.gitops.envoy_image)[1], ""))
+      ))
     )
-    error_message = "Use an HTTPS repository ending in .git without credentials and two digest-pinned images."
+    error_message = "Use a credential-free HTTPS .git repository, a digest-pinned OCE controller and, if mirrored, the matching Envoy index or AMD64 digest."
   }
 }

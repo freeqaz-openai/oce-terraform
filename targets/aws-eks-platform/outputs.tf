@@ -5,7 +5,7 @@ output "bootstrap" {
     namespaces = {
       for name, ns in kubernetes_namespace_v1.platform : name => ns.metadata[0].uid
     }
-    envoy_image   = var.gitops.envoy_image
+    envoy_image   = local.envoy_image
     applications  = local.templates
     gateway_class = local.gateway_class
     secret_store  = var.secrets.enabled ? local.store : null

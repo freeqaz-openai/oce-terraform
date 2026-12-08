@@ -16,7 +16,6 @@ variables {
   gitops = {
     site_repo_url    = "https://git.example.org/team/site.git"
     controller_image = "registry.example.org/oce/controller@sha256:${sha256("controller")}"
-    envoy_image      = "registry.example.org/envoyproxy/envoy@sha256:${sha256("envoy")}"
   }
 }
 
@@ -119,8 +118,35 @@ run "reject_mutable_image" {
     gitops = {
       site_repo_url    = "https://git.example.org/team/site.git"
       controller_image = "registry.example.org/oce/controller:latest"
-      envoy_image      = "registry.example.org/envoyproxy/envoy@sha256:${sha256("envoy")}"
     }
   }
   expect_failures = [var.gitops]
+}
+
+run "refuse_unrelated_proxy_image" {
+  command = plan
+  variables {
+    gitops = {
+      site_repo_url    = "https://git.example.org/team/site.git"
+      controller_image = "registry.example.org/oce/controller@sha256:${sha256("controller")}"
+      envoy_image      = "registry.example.org/envoy@sha256:${sha256("unrelated")}"
+    }
+  }
+  expect_failures = [var.gitops]
+}
+
+run "retain_exact_amd64_proxy_when_mirrored" {
+  command = plan
+  variables {
+    install_controllers = true
+    gitops = {
+      site_repo_url    = "https://git.example.org/team/site.git"
+      controller_image = "registry.example.org/oce/controller@sha256:${sha256("controller")}"
+      envoy_image      = "registry.example.org/envoy@sha256:38e16aa834a6aa2ea3c9f3da85d832ad892b2bc49bdb1066bf60a0effe3ca756"
+    }
+  }
+  assert {
+    condition     = output.bootstrap.envoy_image == var.gitops.envoy_image
+    error_message = "Keep the selected mirror and exact AMD64 digest in the operator handoff."
+  }
 }
