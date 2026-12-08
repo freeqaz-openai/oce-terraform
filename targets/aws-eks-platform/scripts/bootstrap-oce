@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -353,6 +354,14 @@ def pin_policy(source, directory):
     return path, raw
 
 
+def executable_identity(path):
+    try:
+        info = path.stat()
+    except OSError:
+        raise Stop("The qualified kubectl executable is unavailable") from None
+    return info.st_dev, info.st_ino, info.st_ctime_ns
+
+
 class Cluster:
     def __init__(self, config, policy, directory, checkpoint):
         self.checkpoint = checkpoint
@@ -360,8 +369,12 @@ class Cluster:
         self.staged_policy, self.approved = pin_policy(policy, directory)
         path = directory / "kubeconfig"
         write(path, encode(kubeconfig(config["cluster"])))
+        client = shutil.which("kubectl")
+        require(client, "Install a qualified kubectl on the trusted PATH")
+        self.client = Path(client).absolute()
+        self.identity = executable_identity(self.client)
         self.command = [
-            "kubectl",
+            str(self.client),
             "--kuberc",
             str(self.staged_policy),
             "--kubeconfig",
@@ -393,6 +406,7 @@ class Cluster:
             policy_bytes(self.policy) == self.approved == policy_bytes(self.staged_policy),
             "The approved or staged kuberc policy changed",
         )
+        require(executable_identity(self.client) == self.identity, "The qualified kubectl executable changed")
         namespace = ["-n", ns] if ns else []
         return run("kubectl " + " ".join(args[:2]), *self.command, *namespace, *args, data=data)
 

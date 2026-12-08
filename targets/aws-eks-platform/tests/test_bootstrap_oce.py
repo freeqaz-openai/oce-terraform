@@ -239,7 +239,13 @@ class IdentityTest(unittest.TestCase):
 
 
 class RecoveryTest(unittest.TestCase):
-    def test_withdrawal_or_policy_replacement_stops_the_next_kubectl_process(self):
+    def fixture_client(self, root):
+        client = root / "kubectl"
+        client.write_text("#!/bin/sh\nexit 77\n")
+        client.chmod(0o700)
+        return client
+
+    def test_policy_withdrawal_or_client_replacement_stops_the_next_process(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "approved"
@@ -265,13 +271,15 @@ class RecoveryTest(unittest.TestCase):
                 ),
                 "secret_store": None,
             }
-            with patch.dict(os.environ, KUBECTL_KUBERC="true", KUBERC=str(source)), patch.object(
-                bootstrap, "run"
-            ) as command:
+            client = self.fixture_client(root)
+            with patch.dict(
+                os.environ, PATH=str(root), KUBECTL_KUBERC="true", KUBERC=str(source)
+            ), patch.object(bootstrap, "run") as command:
                 command.side_effect = [
                     b'{"clientVersion":{"gitVersion":"v1.35.0","platform":"linux/amd64"}}'
                 ] + [b'{"metadata":{"uid":"uid"}}'] * len(config["namespaces"])
                 cluster = bootstrap.Cluster(config, source, root, Mock())
+                self.assertEqual(command.call_args.args[1], str(client))
                 command.reset_mock()
                 for path in (source, root / "kuberc"):
                     with self.subTest(path=path):
@@ -286,6 +294,12 @@ class RecoveryTest(unittest.TestCase):
                             cluster.get("argocd", "application", "oce")
                         path.unlink()
                         path.write_bytes(raw)
+                # A package update can replace the binary while leaving PATH
+                # and the approved policy untouched.
+                client.rename(root / "previous")
+                self.fixture_client(root)
+                with self.assertRaisesRegex(bootstrap.Stop, "executable changed"):
+                    cluster.get("argocd", "application", "oce")
                 command.assert_not_called()
 
     def test_pending_attempt_and_wrong_phase_refuse_before_contact(self):
@@ -346,8 +360,9 @@ class RecoveryTest(unittest.TestCase):
                     + [b'{"metadata":{"uid":"uid"}}'] * len(names)
                     + [bootstrap.Stop("timeout")]
                 )
+                self.fixture_client(root)
                 with patch.dict(
-                    os.environ, KUBECTL_KUBERC="true", KUBERC=str(args.policy)
+                    os.environ, PATH=str(root), KUBECTL_KUBERC="true", KUBERC=str(args.policy)
                 ), self.assertRaisesRegex(bootstrap.Stop, "timeout"):
                     bootstrap.execute(args)
                 self.assertNotIn("private-fixture", str(command.call_args.args))

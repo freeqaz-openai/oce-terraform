@@ -35,8 +35,9 @@ Before the first foundation kubectl read, use the credential owner's
 approved client and policy described below. Run
 `export KUBERC="${POLICY_FILE:?}"` in each operator shell. Leave
 `KUBECTL_KUBERC` unset or `true`. Stop if these settings conflict with an
-existing policy. The helper rechecks both the original and staged policy
-bytes before each kubectl invocation. It cannot cancel an in-flight request.
+existing policy. The helper rechecks the selected executable and both the
+original and staged policy files before each kubectl invocation. It cannot
+cancel an in-flight request.
 
 Complete the foundation guide through **Select the applied cluster**. Keep
 its Bash session, private run directory and direct API access. Skip the
