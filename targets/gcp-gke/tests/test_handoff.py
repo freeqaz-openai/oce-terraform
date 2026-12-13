@@ -223,6 +223,25 @@ class HandoffTest(unittest.TestCase):
         self.site["runtime"]["nodeSelector"] = {"site": "west"}
         self.invoke()
 
+    def test_gateway_topology_must_match_one_node_selected_for_the_gateway(self):
+        east = node("control")
+        east["metadata"]["name"] = "east"
+        east["metadata"]["labels"]["site"] = "east"
+        self.responses["nodes"]["items"].append(east)
+        self.responses["csinodes"]["items"].append({
+            "metadata": {"name": "east"}, "spec": {"drivers": [{"name": DRIVER}]},
+        })
+        self.responses["storageclasses"]["items"][0]["allowedTopologies"] = [
+            {"matchLabelExpressions": [{"key": "oce-role", "values": ["agents"]}]},
+            {"matchLabelExpressions": [
+                {"key": "topology.kubernetes.io/zone", "values": ["us-central1-b", "us-central1-a"]},
+                {"key": "site", "values": ["east"]},
+            ]},
+        ]
+        self.invoke(refusal="allowedTopologies exclude all eligible nodes for runtime.gatewayNodeSelector")
+        self.site["runtime"].pop("gatewayNodeSelector")
+        self.invoke()
+
     def test_checks_gateway_and_default_disk_behavior_separately(self):
         classes = self.responses["storageclasses"]["items"]
         gateway = classes[0]
@@ -238,4 +257,11 @@ class HandoffTest(unittest.TestCase):
         other["volumeBindingMode"] = "Immediate"
         self.invoke(refusal="WaitForFirstConsumer")
         other["volumeBindingMode"] = "WaitForFirstConsumer"
+        other["allowedTopologies"] = [{"matchLabelExpressions": [
+            {"key": "topology.gke.io/zone", "values": ["us-central1-a"]},
+        ]}]
+        control, agent = self.responses["nodes"]["items"]
+        control["metadata"]["labels"]["topology.gke.io/zone"] = "us-central1-a"
+        self.invoke(refusal="allowedTopologies exclude all eligible nodes for runtime.nodeSelector")
+        agent["metadata"]["labels"]["topology.gke.io/zone"] = "us-central1-a"
         self.assertIn("can delete its disk", self.invoke().stderr)

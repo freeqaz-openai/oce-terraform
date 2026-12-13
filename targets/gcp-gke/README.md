@@ -159,9 +159,13 @@ export OCC_PROFILE_INPUT="$OCC_INPUT_DIRECTORY/profile-input.json"
 The helper repeats the cluster check. Each final selector must match at least
 one Ready node after excluding cordoned, deleting and hard-tainted nodes.
 Every remaining match must be in the intended pool and zone, run Linux amd64
-and kubelet 1.35 or newer, and have the PD driver registered. Repeat after
-node replacements and upgrades. The check covers the default and Gateway
-classes. It cannot predict capacity, mounts, admission or network reachability.
+and kubelet 1.35 or newer, and have the PD driver registered. If a StorageClass
+sets `allowedTopologies`, at least one eligible node for that workload must
+have labels matching a complete term. The helper checks the Gateway class
+against `runtime.gatewayNodeSelector` and the default class for dedicated
+Agent disks against `runtime.nodeSelector`. Repeat after node replacements
+and upgrades. The check cannot predict capacity, mounts, admission or network
+reachability.
 
 Review the resulting private API `/32` for TCP 443. A conflicting site address
 or port stops preparation. Keep these traffic paths separate.

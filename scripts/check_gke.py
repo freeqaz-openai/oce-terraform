@@ -151,7 +151,12 @@ def compatible(node, pool, zone, drivers):
     )
 
 
-def check_storage(classes, gateway):
+def matches_topology(term, labels):
+    expressions = term.get("matchLabelExpressions")
+    return bool(expressions) and all(labels.get(expr["key"]) in expr["values"] for expr in expressions)
+
+
+def check_storage(classes, gateway, eligible_labels):
     defaults = []
     selected = None
     for storage in classes:
@@ -165,12 +170,15 @@ def check_storage(classes, gateway):
             defaults.append(storage)
     if len(defaults) != 1:
         raise SystemExit("Review the cluster StorageClasses and select exactly one default for dedicated Agent claims.")
-    for storage in (selected, defaults[0]):
+    for path, storage in (("runtime.gatewayNodeSelector", selected), ("runtime.nodeSelector", defaults[0])):
         if (
             not storage or storage.get("provisioner") != PD_DRIVER
             or storage.get("volumeBindingMode") != "WaitForFirstConsumer"
         ):
             raise SystemExit("The Gateway and default StorageClasses must exist and use GCE PD CSI with WaitForFirstConsumer.")
+        terms = storage.get("allowedTopologies")
+        if terms and not any(matches_topology(term, labels) for labels in eligible_labels[path] for term in terms):
+            raise SystemExit(f"StorageClass allowedTopologies exclude all eligible nodes for {path}.")
     if selected.get("reclaimPolicy") != "Retain" or selected.get("parameters", {}).get("type") != "pd-balanced":
         raise SystemExit("The Gateway StorageClass must retain pd-balanced disks. Review examples/storage-class.yaml.")
     if defaults[0].get("reclaimPolicy") != "Retain":
@@ -195,6 +203,7 @@ def check_placement(site, zone, kube):
         item["metadata"]["name"] for item in kubectl(kube, "get", "csinodes").get("items", [])
         if any(driver.get("name") == PD_DRIVER for driver in item.get("spec", {}).get("drivers") or [])
     }
+    eligible_labels = {}
     for path, selector, pool in (
         ("controlPlane.nodeSelector", control["nodeSelector"], "control"),
         ("runtime.gatewayNodeSelector", runtime["gatewayNodeSelector"], "control"),
@@ -208,7 +217,9 @@ def check_placement(site, zone, kube):
                 f"{path} can select an incompatible GKE node. Check pool, zone, Linux amd64, "
                 "kubelet 1.35+ and PD CSI registration on every match."
             )
-    check_storage(kubectl(kube, "get", "storageclasses").get("items", []), runtime["gatewayStorageClassName"])
+        eligible_labels[path] = [node["metadata"]["labels"] for node in candidates]
+    classes = kubectl(kube, "get", "storageclasses").get("items", [])
+    check_storage(classes, runtime["gatewayStorageClassName"], eligible_labels)
 
 
 if __name__ == "__main__":
