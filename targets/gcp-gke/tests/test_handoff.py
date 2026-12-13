@@ -242,6 +242,37 @@ class HandoffTest(unittest.TestCase):
         self.site["runtime"].pop("gatewayNodeSelector")
         self.invoke()
 
+    def test_warns_only_when_the_gateway_class_excludes_every_eligible_agent(self):
+        classes = self.responses["storageclasses"]["items"]
+        default = classes[0]
+        default["metadata"]["name"] = "standard-rwo"
+        gateway = {**default, "metadata": {"name": CLASS}}
+        classes.append(gateway)
+        default["allowedTopologies"] = [{"matchLabelExpressions": [{"key": "oce-role", "values": ["agents"]}]}]
+        gateway["allowedTopologies"] = [
+            {"matchLabelExpressions": [{"key": "oce-role", "values": ["control"]}]},
+            {"matchLabelExpressions": [{"key": "site", "values": ["east"]}]},
+        ]
+
+        east = node("agents")
+        east["metadata"]["name"] = "east"
+        east["metadata"]["labels"]["site"] = "east"
+        east["spec"] = {"unschedulable": True}
+        self.responses["nodes"]["items"].append(east)
+        self.responses["csinodes"]["items"].append({
+            "metadata": {"name": "east"}, "spec": {"drivers": [{"name": DRIVER}]},
+        })
+        warning = self.invoke().stderr
+        self.assertIn("embedded OpenClaw Gateway", warning)
+        self.assertIn("runtime.gatewayStorageClassName", warning)
+        self.assertIn("runtime.nodeSelector", warning)
+        self.assertIn("Dedicated Codex can proceed", warning)
+        self.assertEqual(json.loads(self.output.read_text())["runtime"]["gatewayStorageClassName"], CLASS)
+
+        east["spec"]["unschedulable"] = False
+        self.output = self.root / "profile-east"
+        self.assertEqual(self.invoke().stderr, "")
+
     def test_checks_gateway_and_default_disk_behavior_separately(self):
         classes = self.responses["storageclasses"]["items"]
         gateway = classes[0]

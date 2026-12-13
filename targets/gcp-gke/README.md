@@ -165,11 +165,21 @@ one Ready node after excluding cordoned, deleting and hard-tainted nodes.
 Every remaining match must be in the intended pool and zone, run Linux amd64
 and kubelet 1.35 or newer, and have the PD driver registered. If a StorageClass
 sets `allowedTopologies`, at least one eligible node for that workload must
-have labels matching a complete term. The helper checks the Gateway class
-against `runtime.gatewayNodeSelector` and the default class for dedicated
-Agent disks against `runtime.nodeSelector`. Repeat after node replacements
-and upgrades. The check cannot predict capacity, mounts, admission or network
-reachability.
+have labels matching a complete term. The helper requires the Gateway class
+to match `runtime.gatewayNodeSelector` on the `control` pool and the default
+class for dedicated Agent disks to match `runtime.nodeSelector` on the
+`agents` pool.
+
+Both profiles use `runtime.gatewayStorageClassName` for the Gateway disk.
+The dedicated Codex Gateway runs on the `control` pool. The embedded OpenClaw
+Gateway runs alongside the Agent on the `agents` pool. Because you choose the
+profile later, the helper warns if the Gateway class excludes every eligible
+Agent node. Dedicated Codex can proceed. Before using `openclaw`, make sure
+the Gateway class also allows at least one eligible node matching
+`runtime.nodeSelector`, then rerun the helper with a new output file.
+
+Repeat after node replacements and upgrades. The check cannot predict
+capacity, mounts, admission or network reachability.
 
 Review the private Kubernetes API `/32` for TCP 443. A conflicting site
 address or port stops preparation. Keep these traffic paths separate.

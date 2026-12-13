@@ -156,6 +156,11 @@ def matches_topology(term, labels):
     return bool(expressions) and all(labels.get(expr["key"]) in expr["values"] for expr in expressions)
 
 
+def allows_placement(storage, eligible_labels):
+    terms = storage.get("allowedTopologies")
+    return not terms or any(matches_topology(term, labels) for labels in eligible_labels for term in terms)
+
+
 def check_storage(classes, gateway, eligible_labels):
     defaults = []
     selected = None
@@ -176,11 +181,17 @@ def check_storage(classes, gateway, eligible_labels):
             or storage.get("volumeBindingMode") != "WaitForFirstConsumer"
         ):
             raise SystemExit("The Gateway and default StorageClasses must exist and use GCE PD CSI with WaitForFirstConsumer.")
-        terms = storage.get("allowedTopologies")
-        if terms and not any(matches_topology(term, labels) for labels in eligible_labels[path] for term in terms):
+        if not allows_placement(storage, eligible_labels[path]):
             raise SystemExit(f"StorageClass allowedTopologies exclude all eligible nodes for {path}.")
     if selected.get("reclaimPolicy") != "Retain" or selected.get("parameters", {}).get("type") != "pd-balanced":
         raise SystemExit("The Gateway StorageClass must retain pd-balanced disks. Review examples/storage-class.yaml.")
+    if not allows_placement(selected, eligible_labels["runtime.nodeSelector"]):
+        print(
+            "Warning for the embedded OpenClaw Gateway. The class in runtime.gatewayStorageClassName "
+            "excludes all eligible Agent nodes. Before using embedded mode, ensure its allowedTopologies "
+            "match at least one eligible node for runtime.nodeSelector. Dedicated Codex can proceed.",
+            file=sys.stderr,
+        )
     if defaults[0].get("reclaimPolicy") != "Retain":
         print("Warning: deleting a default-class Agent claim can delete its disk. Review retention.", file=sys.stderr)
 
