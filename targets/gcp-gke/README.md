@@ -144,10 +144,14 @@ on every eligible Agent node, including replacements after GKE upgrades.
 
 Create `$OCC_INPUT_DIRECTORY/site.json` from the
 [installation profile inputs](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/guides/deploy/installation-profiles.md#prepare-inputs).
-Supply your actual image digests, private TLS PostgreSQL, DNS, Gateway,
-certificate and proxy settings. Keep credentials in the protected OCE Secret
-inputs. Omit example placement, Gateway storage and `controlPlane.clusterCidrs`
-values so the helper can fill them. Extra node labels are preserved.
+For both `openclaw` and `codex`, set digest-pinned images in `site.json`.
+`runtime.image` sets the Gateway and Agent images in `installation.yaml`.
+`controlPlane.controllerImage` sets `images.controller` in `values.yaml`.
+Leave `images.gateway` and `images.agent` out of Helm values.
+Supply private TLS PostgreSQL, DNS, Gateway, certificate and proxy settings.
+Keep credentials in the protected OCE Secret inputs. Omit example placement,
+Gateway storage and `controlPlane.clusterCidrs` values so the helper can fill
+them. Extra node labels are preserved.
 
 ```bash
 export OCC_PROFILE_INPUT="$OCC_INPUT_DIRECTORY/profile-input.json"
@@ -167,17 +171,23 @@ Agent disks against `runtime.nodeSelector`. Repeat after node replacements
 and upgrades. The check cannot predict capacity, mounts, admission or network
 reachability.
 
-Review the resulting private API `/32` for TCP 443. A conflicting site address
-or port stops preparation. Keep these traffic paths separate.
+Review the private Kubernetes API `/32` for TCP 443. A conflicting site
+address or port stops preparation. Keep these traffic paths separate.
 
-- **API egress.** [GKE Dataplane V2](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy)
+- **Kubernetes API egress.** [GKE Dataplane V2](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy)
   excludes Pod and Service addresses from `ipBlock`. Use the private control
   plane destination. The OCE prerequisite diagnostic compares its own
   `apiCidrs` inventory against the Service IP and EndpointSlice addresses.
   Keep that inventory separate from the GKE Helm profile. Avoid copying
   the Service IP, the full control-plane range or an EKS inventory. Exercise
   API access, DNS, TLS PostgreSQL and a denied destination under the restricted
-  initialization policy. The API and Worker Pods have broader egress.
+  initialization policy. Check the policies rendered by your OCE release.
+  The [stock control-plane rule](https://github.com/openclaw/openclaw-enterprise/blob/0e95433b077d247f1c247f6e4e56c4b53b2700e0/deploy/helm/openclaw-enterprise/templates/networkpolicies.yaml#L38-L52)
+  allows OCE API and Worker Pods to reach any destination on any port,
+  including internal services. It does not select Agent or Sandbox Pods.
+- **GitHub sign-in through Keycloak.** Check DNS, routing and TLS from
+  the OCE API to Keycloak's token and signing key (JWKS) URLs and separately
+  from Keycloak to GitHub. Avoid pinning rotating IP addresses.
 - **Webhook ingress.** Verify admission through each prerequisite webhook.
   Check the actual source, firewall and policy for the webhook's Pod port.
 - **Agent status.** Determine `controlPlane.pluginStatusProxySourceCidrs` from
@@ -206,7 +216,11 @@ Review warnings and the paired `values.yaml` and `installation.yaml`. Follow
 in the same shell using the rendered files. Complete the shared credential and
 configuration checks, workspace access and GKE traffic checks, then use
 the matching OCC installation procedure. Verify a saved Agent and the traffic
-paths above before admitting users.
+paths above before admitting users. For GitHub through Keycloak, complete
+the first browser sign-in with a controlled test account. Sign out and repeat
+in a fresh browser session. Confirm both sign-ins reach the same OCE user.
+If only first sign-in fails, check the
+[Keycloak broker return path](https://github.com/openclaw/openclaw-enterprise/blob/main/docs/guides/deploy/oidc-operations.md#first-github-sign-in-fails-through-keycloak).
 
 ## Tear down
 
